@@ -16,9 +16,9 @@ use crate::obu::bitreader::BitReader;
 use crate::types::{
     AmbisonicsConfig, AmbisonicsMode, AnimationType, AudioElement, AudioElementType, AudioFrameObu,
     ChannelLayer, CodecConfig, CodecId, ElementConfig, ElementMixConfig, IamfChannelLayout,
-    LoudnessInfo, MixAnnotation, MixGainConfig, MixPresentation, ParameterBlock, ParameterData,
-    ParameterDataKind, ParameterDefinition, ParameterSubblock, ReconGainLayout, ReconLayerGains,
-    ScalableChannelConfig, SubMix, SubMixLayout,
+    LoudnessInfo, MixAnnotation, MixGainConfig, MixPresentation, ParameterBlock,
+    ParameterBlockSpec, ParameterData, ParameterDataKind, ParameterDefinition, ParameterSubblock,
+    ReconGainLayout, ReconLayerGains, ScalableChannelConfig, SubMix, SubMixLayout,
 };
 use std::collections::HashMap;
 use std::hash::BuildHasher;
@@ -249,14 +249,22 @@ pub fn parse_audio_element(data: &[u8]) -> IamfResult<AudioElement> {
         let param_definition_mode = (mode_byte >> 7) & 1 != 0;
         let mut duration = 0;
         let mut constant_subblock_duration = 0;
+        let mut subblock_durations = Vec::new();
         if !param_definition_mode {
             duration = read_leb128_u32(data, &mut pos)?;
             constant_subblock_duration = read_leb128_u32(data, &mut pos)?;
             if constant_subblock_duration == 0 {
                 let num_subblocks = read_leb128_u32(data, &mut pos)?;
                 let cap = bounded_capacity(num_subblocks, data.len().saturating_sub(pos))?;
+                subblock_durations.reserve(cap);
+                let mut used = 0u32;
                 for _ in 0..cap.saturating_sub(1) {
-                    let _subblock_dur = read_leb128_u32(data, &mut pos)?;
+                    let subblock_dur = read_leb128_u32(data, &mut pos)?;
+                    used = used.saturating_add(subblock_dur);
+                    subblock_durations.push(subblock_dur);
+                }
+                if cap > 0 {
+                    subblock_durations.push(duration.saturating_sub(used));
                 }
             }
         }
@@ -280,6 +288,7 @@ pub fn parse_audio_element(data: &[u8]) -> IamfResult<AudioElement> {
             param_definition_mode,
             duration,
             constant_subblock_duration,
+            subblock_durations,
             parameter_kind,
             default_dmixp_mode,
             default_w,
@@ -472,6 +481,7 @@ pub fn parse_mix_presentation(data: &[u8]) -> IamfResult<MixPresentation> {
     let num_sub_mixes = read_leb128_u32(data, &mut pos)?;
     let cap = bounded_capacity(num_sub_mixes, data.len().saturating_sub(pos))?;
     let mut sub_mixes = Vec::with_capacity(cap);
+    let mut parameter_definitions = Vec::new();
 
     for _ in 0..num_sub_mixes {
         let num_audio_elements = read_leb128_u32(data, &mut pos)?;
@@ -496,7 +506,8 @@ pub fn parse_mix_presentation(data: &[u8]) -> IamfResult<MixPresentation> {
             pos += rendering_config_extension_size as usize;
 
             // element mix gain
-            let mix_gain = parse_mix_gain_config(data, &mut pos)?;
+            let (mix_gain, mix_gain_def) = parse_mix_gain_config(data, &mut pos)?;
+            parameter_definitions.push(mix_gain_def);
 
             element_mix_configs.push(ElementMixConfig {
                 audio_element_id,
@@ -505,7 +516,8 @@ pub fn parse_mix_presentation(data: &[u8]) -> IamfResult<MixPresentation> {
         }
 
         // output mix gain
-        let output_mix_gain = parse_mix_gain_config(data, &mut pos)?;
+        let (output_mix_gain, output_mix_gain_def) = parse_mix_gain_config(data, &mut pos)?;
+        parameter_definitions.push(output_mix_gain_def);
 
         // v1.1 loudness layouts: a count followed by one Layout +
         // loudness pair each. The Layout is a 2-bit type (0/1 reserved,
@@ -574,32 +586,59 @@ pub fn parse_mix_presentation(data: &[u8]) -> IamfResult<MixPresentation> {
         mix_presentation_id,
         annotations,
         sub_mixes,
+        parameter_definitions,
     })
 }
 
-fn parse_mix_gain_config(data: &[u8], pos: &mut usize) -> IamfResult<MixGainConfig> {
+fn parse_mix_gain_config(
+    data: &[u8],
+    pos: &mut usize,
+) -> IamfResult<(MixGainConfig, ParameterDefinition)> {
     let parameter_id = read_leb128_u32(data, pos)?;
-    let _parameter_rate = read_leb128_u32(data, pos)?;
+    let parameter_rate = read_leb128_u32(data, pos)?;
     let mode_byte = read_u8(data, pos)?;
     let param_definition_mode = (mode_byte >> 7) & 1 != 0;
+    let mut duration = 0;
+    let mut constant_subblock_duration = 0;
+    let mut subblock_durations = Vec::new();
     if !param_definition_mode {
-        let _duration = read_leb128_u32(data, pos)?;
-        let constant_subblock_duration = read_leb128_u32(data, pos)?;
+        duration = read_leb128_u32(data, pos)?;
+        constant_subblock_duration = read_leb128_u32(data, pos)?;
         if constant_subblock_duration == 0 {
             let num_subblocks = read_leb128_u32(data, pos)?;
             let cap = bounded_capacity(num_subblocks, data.len().saturating_sub(*pos))?;
+            subblock_durations.reserve(cap);
+            let mut used = 0u32;
             for _ in 0..cap.saturating_sub(1) {
-                let _dur = read_leb128_u32(data, pos)?;
+                let dur = read_leb128_u32(data, pos)?;
+                used = used.saturating_add(dur);
+                subblock_durations.push(dur);
+            }
+            if cap > 0 {
+                subblock_durations.push(duration.saturating_sub(used));
             }
         }
     }
     let gain_raw = read_i16_be(data, pos)?;
     let default_mix_gain_db = f32::from(gain_raw) / 256.0; // Q7.8
 
-    Ok(MixGainConfig {
-        parameter_id,
-        default_mix_gain_db,
-    })
+    Ok((
+        MixGainConfig {
+            parameter_id,
+            default_mix_gain_db,
+        },
+        ParameterDefinition {
+            parameter_id,
+            parameter_rate,
+            param_definition_mode,
+            duration,
+            constant_subblock_duration,
+            subblock_durations,
+            parameter_kind: ParameterDataKind::MixGain,
+            default_dmixp_mode: None,
+            default_w: None,
+        },
+    ))
 }
 
 fn parse_loudness_info(data: &[u8], pos: &mut usize) -> IamfResult<LoudnessInfo> {
@@ -658,28 +697,62 @@ fn parse_loudness_info(data: &[u8], pos: &mut usize) -> IamfResult<LoudnessInfo>
 /// Returns an error if the payload is truncated, a `ReconGain` parameter
 /// has no descriptor layout, its flags exceed the 12 defined channel bits,
 /// or a subblock count is implausible.
-pub fn parse_parameter_block_with_kind<S: BuildHasher>(
+/// Parse a Parameter Block OBU using full descriptor specs (including
+/// `param_definition_mode == 0` timing inherited from descriptors).
+///
+/// # Errors
+/// Returns an error if the payload is truncated, a `ReconGain` parameter
+/// has no descriptor layout, its flags exceed the 12 defined channel bits,
+/// or a subblock count is implausible.
+pub fn parse_parameter_block_with_specs<S1: BuildHasher, S2: BuildHasher>(
     data: &[u8],
-    kind_lookup: &HashMap<u32, ParameterDataKind, S>,
-    recon_layouts: &HashMap<u32, ReconGainLayout, S>,
+    specs: &HashMap<u32, ParameterBlockSpec, S1>,
+    recon_layouts: &HashMap<u32, ReconGainLayout, S2>,
 ) -> IamfResult<ParameterBlock> {
     let mut pos = 0;
     let parameter_id = read_leb128_u32(data, &mut pos)?;
-    let duration = read_leb128_u32(data, &mut pos)?;
-    let constant_subblock_duration = read_leb128_u32(data, &mut pos)?;
 
-    let num_subblocks = if constant_subblock_duration == 0 {
-        read_leb128_u32(data, &mut pos)?
-    } else if constant_subblock_duration > 0 && duration > 0 {
-        duration.div_ceil(constant_subblock_duration)
-    } else {
-        1
-    };
-
-    let kind = kind_lookup
-        .get(&parameter_id)
-        .copied()
+    let spec = specs.get(&parameter_id);
+    let mode_zero = spec.is_some_and(|s| !s.param_definition_mode);
+    let kind = spec
+        .map(|s| s.parameter_kind)
         .unwrap_or(ParameterDataKind::MixGain);
+
+    let (duration, constant_subblock_duration, num_subblocks, preset_durations): (
+        u32,
+        u32,
+        u32,
+        Option<&[u32]>,
+    ) = if let Some(s) = spec.filter(|s| !s.param_definition_mode) {
+        let num_sb = if s.constant_subblock_duration == 0 {
+            u32::try_from(s.subblock_durations.len()).unwrap_or(u32::MAX)
+        } else if s.duration > 0 {
+            s.duration.div_ceil(s.constant_subblock_duration)
+        } else {
+            1
+        };
+        (
+            s.duration,
+            s.constant_subblock_duration,
+            num_sb,
+            if s.constant_subblock_duration == 0 {
+                Some(s.subblock_durations.as_slice())
+            } else {
+                None
+            },
+        )
+    } else {
+        let duration = read_leb128_u32(data, &mut pos)?;
+        let constant_subblock_duration = read_leb128_u32(data, &mut pos)?;
+        let num_subblocks = if constant_subblock_duration == 0 {
+            read_leb128_u32(data, &mut pos)?
+        } else if constant_subblock_duration > 0 && duration > 0 {
+            duration.div_ceil(constant_subblock_duration)
+        } else {
+            1
+        };
+        (duration, constant_subblock_duration, num_subblocks, None)
+    };
 
     // Bound the number of subblocks to prevent unbounded allocation/iteration.
     // Every subblock consumes at least one byte except a ReconGain subblock
@@ -702,9 +775,11 @@ pub fn parse_parameter_block_with_kind<S: BuildHasher>(
     };
     let mut subblocks = Vec::with_capacity(cap_n);
     for i in 0..num_subblocks {
-        let subblock_duration = if constant_subblock_duration != 0 {
+        let subblock_duration = if let Some(durs) = preset_durations {
+            durs.get(i as usize).copied().unwrap_or(0)
+        } else if constant_subblock_duration != 0 {
             constant_subblock_duration
-        } else if i + 1 < num_subblocks {
+        } else if !mode_zero && i + 1 < num_subblocks {
             read_leb128_u32(data, &mut pos)?
         } else {
             let used: u32 = subblocks
@@ -740,6 +815,29 @@ pub fn parse_parameter_block_with_kind<S: BuildHasher>(
         constant_subblock_duration,
         subblocks,
     })
+}
+
+pub fn parse_parameter_block_with_kind<S: BuildHasher>(
+    data: &[u8],
+    kind_lookup: &HashMap<u32, ParameterDataKind, S>,
+    recon_layouts: &HashMap<u32, ReconGainLayout, S>,
+) -> IamfResult<ParameterBlock> {
+    let specs: HashMap<u32, ParameterBlockSpec> = kind_lookup
+        .iter()
+        .map(|(&id, &kind)| {
+            (
+                id,
+                ParameterBlockSpec {
+                    parameter_kind: kind,
+                    param_definition_mode: true,
+                    duration: 0,
+                    constant_subblock_duration: 0,
+                    subblock_durations: Vec::new(),
+                },
+            )
+        })
+        .collect();
+    parse_parameter_block_with_specs(data, &specs, recon_layouts)
 }
 
 /// Backwards-compatible wrapper: every parameter is decoded as `MixGain`.
@@ -919,10 +1017,16 @@ pub fn parse_descriptors(data: &[u8]) -> IamfResult<(IamfDescriptors, usize)> {
 /// # Errors
 /// Returns `IamfError::EndOfStream` if no audio frames remain, or an
 /// error if an OBU header is malformed.
-pub fn parse_temporal_unit_with_kinds<S: BuildHasher>(
+/// Parse a single temporal unit using full descriptor parameter specs
+/// (supporting both `param_definition_mode == 0` and `param_definition_mode == 1`).
+///
+/// # Errors
+/// Returns `IamfError::EndOfStream` if no audio frames remain, or an
+/// error if an OBU header is malformed.
+pub fn parse_temporal_unit_with_specs<S1: BuildHasher, S2: BuildHasher>(
     data: &[u8],
-    parameter_kinds: &HashMap<u32, ParameterDataKind, S>,
-    recon_layouts: &HashMap<u32, ReconGainLayout, S>,
+    parameter_specs: &HashMap<u32, ParameterBlockSpec, S1>,
+    recon_layouts: &HashMap<u32, ReconGainLayout, S2>,
 ) -> IamfResult<(TemporalUnit, usize)> {
     let mut pos = 0;
     let mut parameter_blocks = Vec::new();
@@ -960,7 +1064,7 @@ pub fn parse_temporal_unit_with_kinds<S: BuildHasher>(
         match header.obu_type {
             ObuType::ParameterBlock => {
                 if let Ok(pb) =
-                    parse_parameter_block_with_kind(payload, parameter_kinds, recon_layouts)
+                    parse_parameter_block_with_specs(payload, parameter_specs, recon_layouts)
                 {
                     parameter_blocks.push(pb);
                 }
@@ -1002,6 +1106,29 @@ pub fn parse_temporal_unit_with_kinds<S: BuildHasher>(
         },
         pos,
     ))
+}
+
+pub fn parse_temporal_unit_with_kinds<S: BuildHasher>(
+    data: &[u8],
+    parameter_kinds: &HashMap<u32, ParameterDataKind, S>,
+    recon_layouts: &HashMap<u32, ReconGainLayout, S>,
+) -> IamfResult<(TemporalUnit, usize)> {
+    let specs: HashMap<u32, ParameterBlockSpec> = parameter_kinds
+        .iter()
+        .map(|(&id, &kind)| {
+            (
+                id,
+                ParameterBlockSpec {
+                    parameter_kind: kind,
+                    param_definition_mode: true,
+                    duration: 0,
+                    constant_subblock_duration: 0,
+                    subblock_durations: Vec::new(),
+                },
+            )
+        })
+        .collect();
+    parse_temporal_unit_with_specs(data, &specs, recon_layouts)
 }
 
 /// Legacy wrapper: parse a temporal unit with no parameter-kind hints.

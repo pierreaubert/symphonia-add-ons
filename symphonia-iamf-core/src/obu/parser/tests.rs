@@ -5,6 +5,7 @@ use super::parse::parse_mix_presentation;
 use super::parse::parse_obu_header;
 use super::parse::parse_parameter_block;
 use super::parse::parse_parameter_block_with_kind;
+use super::parse::parse_parameter_block_with_specs;
 use super::parse::parse_sequence_header;
 use super::read::read_leb128;
 use crate::error::IamfError;
@@ -360,4 +361,63 @@ fn all_unknown_bs2051_layouts_fall_back_to_stereo() {
     let sub = &mp.sub_mixes[0];
     assert!(sub.layouts.is_empty());
     assert_eq!(sub.output_layout, IamfChannelLayout::Stereo);
+}
+
+#[test]
+fn parameter_block_mode_zero_constant_and_variable_subblocks() {
+    // Mode 0 with constant_subblock_duration: payload omits duration & csd!
+    let mut specs = HashMap::new();
+    specs.insert(
+        42u32,
+        ParameterBlockSpec {
+            parameter_kind: ParameterDataKind::MixGain,
+            param_definition_mode: false,
+            duration: 1024,
+            constant_subblock_duration: 1024,
+            subblock_durations: Vec::new(),
+        },
+    );
+    let no_recon: HashMap<u32, ReconGainLayout> = HashMap::new();
+    // Payload: parameter_id=42, then directly MixGain Step +6.0 dB (0x0600)
+    let payload = [42u8, 0x00, 0x06, 0x00];
+    let pb = parse_parameter_block_with_specs(&payload, &specs, &no_recon).unwrap();
+    assert_eq!(pb.parameter_id, 42);
+    assert_eq!(pb.duration, 1024);
+    assert_eq!(pb.constant_subblock_duration, 1024);
+    assert_eq!(pb.subblocks.len(), 1);
+    assert_eq!(pb.subblocks[0].subblock_duration, 1024);
+    match &pb.subblocks[0].param_data {
+        ParameterData::MixGain {
+            start_point_value, ..
+        } => assert!((*start_point_value - 6.0).abs() < 1e-3),
+        other => panic!("expected MixGain, got {other:?}"),
+    }
+
+    // Mode 0 with variable subblock durations (constant_subblock_duration == 0):
+    // payload omits duration, csd, num_subblocks, AND per-subblock durations.
+    specs.insert(
+        43u32,
+        ParameterBlockSpec {
+            parameter_kind: ParameterDataKind::DemixingInfo,
+            param_definition_mode: false,
+            duration: 960,
+            constant_subblock_duration: 0,
+            subblock_durations: vec![320, 640],
+        },
+    );
+    // Payload: parameter_id=43, then two 1-byte DemixingInfo payloads (mode 1 and mode 3)
+    let payload_var = [43u8, 1 << 5, 3 << 5];
+    let pb_var = parse_parameter_block_with_specs(&payload_var, &specs, &no_recon).unwrap();
+    assert_eq!(pb_var.duration, 960);
+    assert_eq!(pb_var.subblocks.len(), 2);
+    assert_eq!(pb_var.subblocks[0].subblock_duration, 320);
+    assert_eq!(pb_var.subblocks[1].subblock_duration, 640);
+    assert!(matches!(
+        pb_var.subblocks[0].param_data,
+        ParameterData::DemixingInfo { dmixp_mode: 1 }
+    ));
+    assert!(matches!(
+        pb_var.subblocks[1].param_data,
+        ParameterData::DemixingInfo { dmixp_mode: 3 }
+    ));
 }

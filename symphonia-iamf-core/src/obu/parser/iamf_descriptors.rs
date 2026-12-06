@@ -1,5 +1,6 @@
 use crate::types::{
-    AudioElement, CodecConfig, ElementConfig, MixPresentation, ParameterDataKind, ReconGainLayout,
+    AudioElement, CodecConfig, ElementConfig, MixPresentation, ParameterBlockSpec,
+    ParameterDataKind, ReconGainLayout,
 };
 use std::collections::HashMap;
 
@@ -24,6 +25,36 @@ impl IamfDescriptors {
             for pd in &ae.parameter_definitions {
                 map.insert(pd.parameter_id, pd.parameter_kind);
             }
+        }
+        map
+    }
+
+    /// Build a `parameter_id -> ParameterBlockSpec` map from all audio-element
+    /// and mix-presentation parameter definitions, preserving
+    /// `param_definition_mode == 0` timing for `parse_parameter_block_with_specs`.
+    #[must_use]
+    pub fn parameter_specs(&self) -> HashMap<u32, ParameterBlockSpec> {
+        let mut map = HashMap::new();
+        let all_defs = self
+            .audio_elements
+            .iter()
+            .flat_map(|ae| ae.parameter_definitions.iter())
+            .chain(
+                self.mix_presentations
+                    .iter()
+                    .flat_map(|mp| mp.parameter_definitions.iter()),
+            );
+        for pd in all_defs {
+            map.insert(
+                pd.parameter_id,
+                ParameterBlockSpec {
+                    parameter_kind: pd.parameter_kind,
+                    param_definition_mode: pd.param_definition_mode,
+                    duration: pd.duration,
+                    constant_subblock_duration: pd.constant_subblock_duration,
+                    subblock_durations: pd.subblock_durations.clone(),
+                },
+            );
         }
         map
     }

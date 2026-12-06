@@ -211,6 +211,9 @@ pub struct ParameterDefinition {
     pub param_definition_mode: bool,
     pub duration: u32,
     pub constant_subblock_duration: u32,
+    /// Per-subblock durations when `param_definition_mode == false` (mode 0)
+    /// and `constant_subblock_duration == 0`.
+    pub subblock_durations: Vec<u32>,
     /// Parameter payload kind (`parameter_definition_type` field in the
     /// `audio_element` OBU): `MixGain` / `DemixingInfo` / `ReconGain`.
     pub parameter_kind: ParameterDataKind,
@@ -310,12 +313,26 @@ impl ParameterDataKind {
     }
 }
 
+/// Descriptor-side metadata needed to parse a `ParameterBlock` OBU,
+/// including `param_definition_mode == 0` timing inherited from descriptors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParameterBlockSpec {
+    pub parameter_kind: ParameterDataKind,
+    pub param_definition_mode: bool,
+    pub duration: u32,
+    pub constant_subblock_duration: u32,
+    pub subblock_durations: Vec<u32>,
+}
+
 /// Mix presentation descriptor
 #[derive(Debug, Clone)]
 pub struct MixPresentation {
     pub mix_presentation_id: u32,
     pub annotations: Vec<MixAnnotation>,
     pub sub_mixes: Vec<SubMix>,
+    /// Mix-gain parameter definitions declared by this presentation's sub-mixes
+    /// (needed for `param_definition_mode == 0` parameter blocks).
+    pub parameter_definitions: Vec<ParameterDefinition>,
 }
 
 /// Language-tagged annotation
