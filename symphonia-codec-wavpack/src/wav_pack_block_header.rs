@@ -22,12 +22,12 @@ use symphonia_core::io::{BufReader, ReadBytes};
 #[derive(Clone, Debug)]
 pub(super) struct WavPackBlockHeader {
     pub(super) ck_size: u32,
-    pub(super) _version: u16,
+    pub(super) version: u16,
     pub(super) block_index: u64,
     pub(super) total_samples: Option<u64>,
     pub(super) block_samples: u32,
     pub(super) flags: u32,
-    pub(super) _crc: u32,
+    pub(super) crc: u32,
 }
 
 impl WavPackBlockHeader {
@@ -57,6 +57,13 @@ impl WavPackBlockHeader {
         let flags = reader.read_u32()?;
         let crc = reader.read_u32()?;
 
+        // `shifted_bits` must leave at least one real bit per sample;
+        // otherwise the width computation in `bits_per_sample` underflows.
+        let shifted_bits = (flags & SHIFT_MASK) >> SHIFT_LSB;
+        if shifted_bits >= ((flags & BYTES_STORED) + 1) * 8 {
+            return decode_error("wavpack: invalid shifted bits");
+        }
+
         let total_samples = if total_samples_lo == u32::MAX {
             None
         } else {
@@ -65,12 +72,12 @@ impl WavPackBlockHeader {
 
         Ok(WavPackBlockHeader {
             ck_size,
-            _version: version,
+            version,
             block_index: u64::from(block_index_lo) + (block_index_hi << 32),
             total_samples,
             block_samples,
             flags,
-            _crc: crc,
+            crc,
         })
     }
 
@@ -95,7 +102,9 @@ impl WavPackBlockHeader {
     }
 
     pub(super) fn bits_per_sample(&self) -> u32 {
-        self.bytes_per_sample() * 8 - self.shifted_bits()
+        // `parse` rejects `shifted_bits >= width`; saturate anyway so a
+        // hand-built header can never underflow here.
+        (self.bytes_per_sample() * 8).saturating_sub(self.shifted_bits())
     }
 
     pub(super) fn sample_rate_from_flags(&self) -> Option<u32> {

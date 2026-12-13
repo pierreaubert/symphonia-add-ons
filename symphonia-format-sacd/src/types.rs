@@ -62,6 +62,7 @@ pub(super) struct FrameInfo {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct MasterToc {
+    pub(super) text_character_set: u8,
     pub(super) area_1_toc_1_start: u32,
     pub(super) area_1_toc_2_start: u32,
     pub(super) area_2_toc_1_start: u32,

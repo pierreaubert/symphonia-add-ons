@@ -58,6 +58,24 @@ fn wavpack_bitreader_reads_lsb_first_codes() {
     assert_eq!(bits.read_code(5).unwrap(), 5);
 }
 
+/// The escape count after 16 ones is a raw unary count: a count of
+/// exactly 16 means a 16-bit value follows. Reading it as another
+/// limited-ones value (recursion) desyncs on real loud samples, where
+/// the count is 16 for any ones total in `32784..=65551`.
+#[test]
+fn wavpack_bitreader_reads_long_ones_escape() {
+    let mut raw_bits = vec![1u32; 16];
+    raw_bits.push(0); // first-level terminator
+    raw_bits.extend([1u32; 16]); // cbits = 16 (raw unary)
+    raw_bits.push(0); // cbits terminator
+    // 15 payload bits, LSB first: value 0b101, implicit top bit 1 << 15.
+    raw_bits.extend([1, 0, 1]);
+    raw_bits.extend([0u32; 12]);
+    let data = pack_bits(&raw_bits);
+    let mut bits = WavPackBitReader::new(&data);
+    assert_eq!(bits.read_limited_ones().unwrap(), 16 + (1 << 15) + 0b101);
+}
+
 #[test]
 fn wavpack_words_decoder_reads_zero_run() {
     let data = pack_bits(&[
@@ -168,4 +186,26 @@ fn wavpack_words_decoder_reads_hybrid_correction() {
             correction: -1
         }]
     );
+}
+
+/// Extreme entropy medians push the ones-count range arithmetic past
+/// `u32::MAX`; it must wrap (and then mask) like the C reference, not
+/// panic in debug builds. `get_med(2)` is 2^28 here, and the two-level
+/// ones coding (16 ones, then a 6-bit count of value 0) yields a ones
+/// count of 24, so `22 * 2^28` wraps to `0x6000_0000` and the decoded
+/// word is the bottom of the wrapped range.
+#[test]
+fn wavpack_words_decoder_wraps_range_at_extreme_medians() {
+    let entropy = EntropyVars {
+        median: [[0, 0, 0xFFFF_FFF0], [32, 0, 0]],
+    };
+    let mut words = WordsDecoder::new(entropy, None, 0);
+    let mut raw_bits = vec![1u32; 16];
+    raw_bits.push(0); // first-level terminator at LIMIT_ONES
+    raw_bits.extend([1u32; 6]); // second-level cbits = 6
+    raw_bits.extend([0u32; 40]); // count value, range code, sign
+    let bits = pack_bits(&raw_bits);
+    let mut reader = WavPackBitReader::new(&bits);
+    let word = words.read_word(&mut reader, None, 0).unwrap();
+    assert_eq!(word.value, 0x6000_0002);
 }

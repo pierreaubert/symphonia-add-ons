@@ -10,14 +10,14 @@ use symphonia_core::errors::{Error as SymphoniaError, SeekErrorKind};
 pub(super) fn decode_dst_packet(
     decoder: &mut DstDsdDecoder,
     encoded: &[u8],
-    decoded: &mut Vec<u8>,
+    output: &mut Vec<u8>,
 ) -> SacdResult<usize> {
     let required = decoder.dsd_frame_bytes();
-    if decoded.len() < required {
-        decoded.resize(required, 0);
+    if output.len() < required {
+        output.resize(required, 0);
     }
     decoder
-        .decode_frame(encoded, decoded)
+        .decode_frame(encoded, output)
         .map_err(|err| SacdError::DstDecode(err.to_string()))
 }
 

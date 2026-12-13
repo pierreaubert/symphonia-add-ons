@@ -11,8 +11,10 @@ use super::types::CompleteFrame;
 use super::types::SacdPacket;
 use super::types::SacdResult;
 use super::types::SacdTrack;
+use std::collections::VecDeque;
 use std::io::{Read, Seek};
 
+/// Sequential reader for complete SACD frames from one track.
 pub struct SacdPacketReader<R> {
     pub(super) reader: R,
     pub(super) area: SacdArea,
@@ -20,13 +22,32 @@ pub struct SacdPacketReader<R> {
     pub(super) current_lsn: u32,
     pub(super) end_lsn: u32,
     pub(super) pending: FrameAccumulator,
+    pub(super) queued_frames: VecDeque<CompleteFrame>,
     pub(super) packet_index: u64,
 }
 
+impl<R> std::fmt::Debug for SacdPacketReader<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SacdPacketReader")
+            .field("area", &self.area)
+            .field("track", &self.track)
+            .field("current_lsn", &self.current_lsn)
+            .field("end_lsn", &self.end_lsn)
+            .field("packet_index", &self.packet_index)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<R: Read + Seek> SacdPacketReader<R> {
+    /// Create a reader positioned at the start of one disc track.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the area/track index is out of range, the
+    /// channel count is invalid, or the track LSN range overflows.
     pub fn new(
         reader: R,
-        disc: SacdDisc,
+        disc: &SacdDisc,
         area_index: usize,
         track_index: usize,
     ) -> SacdResult<Self> {
@@ -35,6 +56,9 @@ impl<R: Read + Seek> SacdPacketReader<R> {
             .get(area_index)
             .cloned()
             .ok_or(SacdError::TrackOutOfRange)?;
+        if !(1..=6).contains(&area.channel_count) {
+            return Err(SacdError::InvalidIso("invalid SACD channel count"));
+        }
         let track = area
             .tracks
             .get(track_index)
@@ -53,21 +77,32 @@ impl<R: Read + Seek> SacdPacketReader<R> {
             current_lsn,
             end_lsn,
             pending: FrameAccumulator::default(),
+            queued_frames: VecDeque::new(),
             packet_index: 0,
         })
     }
 
+    /// Read the next complete frame as a packet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a sector cannot be read or an audio frame is
+    /// malformed.
     pub fn next_packet(&mut self) -> SacdResult<Option<SacdPacket>> {
+        if let Some(frame) = self.queued_frames.pop_front() {
+            return Ok(Some(self.frame_to_packet(frame)));
+        }
+
         let mut sector = [0u8; SACD_LSN_SIZE];
 
         while self.current_lsn < self.end_lsn {
             read_sector(&mut self.reader, self.current_lsn, &mut sector)?;
             self.current_lsn += 1;
             let is_last = self.current_lsn >= self.end_lsn;
-            let frames =
-                process_audio_sector(&sector, &self.area, &self.track, &mut self.pending, is_last)?;
+            let frames = process_audio_sector(&sector, &self.area, &mut self.pending, is_last)?;
+            self.queued_frames.extend(frames);
 
-            if let Some(frame) = frames.into_iter().next() {
+            if let Some(frame) = self.queued_frames.pop_front() {
                 let packet = self.frame_to_packet(frame);
                 return Ok(Some(packet));
             }

@@ -16,6 +16,12 @@ pub const SAMPLES_PER_FRAME: u64 = 588;
 
 pub const FRAME_SIZE_64: usize = 4704;
 
+/// DSD sample-frames in one SACD frame at the DSD sample rate.
+///
+/// `FRAME_SIZE_64` is packed bytes per channel; the codec-parameter
+/// contract counts sample-frames, hence one byte carries eight frames.
+pub(super) const CODED_FRAMES_PER_PACKET: u64 = FRAME_SIZE_64 as u64 * 8;
+
 pub const START_OF_MASTER_TOC: u32 = 510;
 
 pub(super) const MASTER_TOC_LEN: u32 = 10;

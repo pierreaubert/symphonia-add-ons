@@ -8,7 +8,7 @@ use super::parse::parse_channel_info;
 use super::parse::parse_dsd_info;
 use super::types::WavPackBlock;
 use super::wav_pack_metadata_iter::WavPackMetadataIter;
-use symphonia_core::errors::Result;
+use symphonia_core::errors::{Result, decode_error};
 
 #[derive(Copy, Clone, Debug, Default)]
 pub(super) struct StreamInfo {
@@ -34,17 +34,18 @@ impl StreamInfo {
 
             match metadata.id {
                 ID_SAMPLE_RATE => {
-                    if matches!(metadata.data.len(), 3 | 4) {
-                        let mut sample_rate = u32::from(metadata.data[0])
-                            | (u32::from(metadata.data[1]) << 8)
-                            | (u32::from(metadata.data[2]) << 16);
-
-                        if metadata.data.len() == 4 {
-                            sample_rate |= (u32::from(metadata.data[3]) & 0x7f) << 24;
-                        }
-
-                        info.sample_rate = Some(sample_rate);
+                    if !matches!(metadata.data.len(), 3 | 4) {
+                        return decode_error("wavpack: invalid sample rate metadata length");
                     }
+                    let mut sample_rate = u32::from(metadata.data[0])
+                        | (u32::from(metadata.data[1]) << 8)
+                        | (u32::from(metadata.data[2]) << 16);
+
+                    if metadata.data.len() == 4 {
+                        sample_rate |= (u32::from(metadata.data[3]) & 0x7f) << 24;
+                    }
+
+                    info.sample_rate = Some(sample_rate);
                 }
                 ID_CHANNEL_INFO => {
                     if let Some((channels, mask)) = parse_channel_info(metadata.data)? {
@@ -52,7 +53,10 @@ impl StreamInfo {
                         info.channel_mask = mask;
                     }
                 }
-                ID_MD5_CHECKSUM if metadata.data.len() == 16 => {
+                ID_MD5_CHECKSUM => {
+                    if metadata.data.len() != 16 {
+                        return decode_error("wavpack: invalid MD5 metadata length");
+                    }
                     let mut md5 = [0; 16];
                     md5.copy_from_slice(metadata.data);
                     info.md5 = Some(md5);

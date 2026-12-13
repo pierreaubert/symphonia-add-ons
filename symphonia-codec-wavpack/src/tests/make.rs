@@ -5,6 +5,7 @@ use super::super::consts::FLOAT_DATA;
 use super::super::consts::ID_CHANNEL_INFO;
 use super::super::consts::ID_ODD_SIZE;
 use super::super::consts::INITIAL_BLOCK;
+use super::super::consts::SHIFT_LSB;
 use super::super::consts::SRATE_LSB;
 use super::super::consts::WAVPACK_HEADER_LEN;
 use super::super::consts::WAVPACK_MARKER;
@@ -63,6 +64,20 @@ fn make_test_block_at_index(
     let mut data = make_test_block(flags, total_samples, block_samples, body);
     data[16..20].copy_from_slice(&block_index.to_le_bytes());
     data
+}
+
+/// `shifted_bits` (31) not smaller than the sample width (8) makes
+/// `bits_per_sample` underflow; the header must be rejected instead.
+#[test]
+fn wavpack_header_rejects_shift_not_smaller_than_sample_width() {
+    let flags = INITIAL_BLOCK | FINAL_BLOCK | (31 << SHIFT_LSB) | (9 << SRATE_LSB);
+    let data = make_test_block(flags, Some(1), 1, &[]);
+    let cursor = Cursor::new(data);
+    let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
+    assert!(
+        WavPackReader::try_new(mss, Default::default()).is_err(),
+        "shift >= sample width must be rejected"
+    );
 }
 
 #[test]

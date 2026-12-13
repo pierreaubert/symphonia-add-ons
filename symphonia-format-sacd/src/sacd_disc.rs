@@ -23,24 +23,33 @@ pub struct SacdDisc {
 }
 
 impl SacdDisc {
+    #[must_use]
     pub fn stereo_area(&self) -> Option<&SacdArea> {
         self.areas
             .iter()
             .find(|area| area.kind == SacdAreaKind::Stereo)
     }
 
+    #[must_use]
     pub fn multichannel_area(&self) -> Option<&SacdArea> {
         self.areas
             .iter()
             .find(|area| area.kind == SacdAreaKind::Multichannel)
     }
 
+    #[must_use]
     pub fn area(&self, kind: SacdAreaKind) -> Option<&SacdArea> {
         self.areas.iter().find(|area| area.kind == kind)
     }
 }
 
 impl SacdDisc {
+    /// Parse SACD disc and area tables from an ISO reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Master TOC, an Area TOC, or a track table
+    /// is missing, unsupported, or malformed.
     pub fn read_from<R: Read + Seek>(reader: &mut R) -> SacdResult<Self> {
         parse_disc(reader)
     }
@@ -48,7 +57,7 @@ impl SacdDisc {
 
 fn parse_disc<R: Read + Seek>(reader: &mut R) -> SacdResult<SacdDisc> {
     let master = read_master_toc(reader)?;
-    let metadata = read_master_text(reader).unwrap_or_default();
+    let metadata = read_master_text(reader, master.text_character_set).unwrap_or_default();
     let mut areas = Vec::new();
 
     if master.area_1_toc_1_start > 0

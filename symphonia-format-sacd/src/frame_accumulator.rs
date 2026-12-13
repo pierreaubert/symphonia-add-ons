@@ -26,6 +26,12 @@ impl FrameAccumulator {
         timecode_frames: Option<u32>,
     ) {
         self.data.clear();
+        if !dst_encoded {
+            let frame_len = usize::from(channel_count) * FRAME_SIZE_64;
+            if self.data.capacity() < frame_len {
+                self.data.reserve(frame_len - self.data.capacity());
+            }
+        }
         self.started = true;
         self.dst_encoded = dst_encoded;
         self.sector_count = i32::from(sector_count);
@@ -42,7 +48,7 @@ impl FrameAccumulator {
         }
         self.data.extend_from_slice(data);
         if self.dst_encoded {
-            self.sector_count -= 1;
+            self.sector_count = self.sector_count.saturating_sub(1);
         }
         Ok(())
     }
@@ -53,19 +59,17 @@ impl FrameAccumulator {
         }
 
         let complete = if self.dst_encoded {
-            self.sector_count <= 0
+            self.sector_count == 0
         } else {
             self.data.len() == usize::from(area.channel_count) * FRAME_SIZE_64
         };
 
-        if complete {
+        complete.then(|| {
             self.started = false;
-            Some(CompleteFrame {
+            CompleteFrame {
                 data: std::mem::take(&mut self.data),
                 timecode_frames: self.timecode_frames,
-            })
-        } else {
-            None
-        }
+            }
+        })
     }
 }

@@ -9,7 +9,7 @@ use super::wav_pack_block_header::WavPackBlockHeader;
 use super::wp::wp_exp2s;
 use std::io::ErrorKind;
 use symphonia_core::errors::{Result, decode_error};
-use symphonia_core::io::{BufReader, MediaSourceStream, ReadBytes};
+use symphonia_core::io::{BufReader, MediaSource, MediaSourceStream, ReadBytes};
 
 pub(super) fn read_block_with_marker(
     reader: &mut MediaSourceStream<'_>,
@@ -24,6 +24,15 @@ pub(super) fn read_block_with_marker(
     data.extend_from_slice(&reader.read_boxed_slice_exact(WAVPACK_HEADER_REST_LEN)?);
 
     let header = WavPackBlockHeader::parse(&data)?;
+    // When the stream length is known, reject a header whose body runs
+    // past it before reading. With an unknown length the hardened
+    // `read_boxed_slice_exact` grows the buffer only as bytes arrive.
+    if let Some(stream_len) = reader.byte_len() {
+        let remaining = stream_len.saturating_sub(reader.pos());
+        if header.body_len() as u64 > remaining {
+            return decode_error("wavpack: block overruns stream");
+        }
+    }
     let body = reader.read_boxed_slice_exact(header.body_len())?;
     data.extend_from_slice(&body);
 

@@ -25,7 +25,7 @@ use symphonia_core::packet::Packet;
 use symphonia_core::support_format;
 use symphonia_core::units::{Duration, Timestamp};
 
-/// WavPack native block reader.
+/// `WavPack` native block reader.
 pub struct WavPackReader<'s> {
     pub(super) reader: MediaSourceStream<'s>,
     pub(super) media_info: MediaInfo,
@@ -37,7 +37,22 @@ pub struct WavPackReader<'s> {
     pub(super) next_ts: Timestamp,
 }
 
+impl std::fmt::Debug for WavPackReader<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WavPackReader")
+            .field("tracks", &self.tracks)
+            .field("next_ts", &self.next_ts)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'s> WavPackReader<'s> {
+    /// Create a reader by parsing the first `WavPack` block.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the first block cannot be read or does not
+    /// describe a supported audio stream.
     pub fn try_new(mut mss: MediaSourceStream<'s>, opts: FormatOptions) -> Result<Self> {
         let marker = mss.read_quad_bytes()?;
         let first = read_block_with_marker(&mut mss, marker)?;

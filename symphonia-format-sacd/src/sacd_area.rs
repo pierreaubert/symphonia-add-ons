@@ -21,6 +21,11 @@ pub struct SacdArea {
 }
 
 impl SacdArea {
+    /// Return a track by its zero-based index in this area.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SacdError::TrackOutOfRange`] if `index` is not present.
     pub fn track(&self, index: usize) -> SacdResult<&SacdTrack> {
         self.tracks.get(index).ok_or(SacdError::TrackOutOfRange)
     }

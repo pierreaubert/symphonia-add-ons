@@ -107,7 +107,7 @@ impl Args {
                     track = Some(
                         value
                             .parse::<u8>()
-                            .map_err(|_| SacdError::InvalidIso("invalid --track value"))?,
+                            .map_err(|err| format!("invalid --track value '{value}': {err}"))?,
                     );
                 }
                 "--format" | "--output-format" => {
@@ -122,7 +122,7 @@ impl Args {
                     };
                     wav_rate = value
                         .parse::<u32>()
-                        .map_err(|_| SacdError::InvalidIso("invalid --wav-rate value"))?;
+                        .map_err(|err| format!("invalid --wav-rate value '{value}': {err}"))?;
                 }
                 "--help" | "-h" => {
                     print_usage();

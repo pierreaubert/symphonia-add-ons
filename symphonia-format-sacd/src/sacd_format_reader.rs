@@ -2,10 +2,10 @@
 
 use super::complete_frame::make_symphonia_packet;
 use super::complete_frame::process_audio_sector;
+use super::consts::CODED_FRAMES_PER_PACKET;
 use super::consts::FORMAT_INFO;
 use super::consts::SACD_LSN_SIZE;
 use super::consts::SACD_SAMPLING_FREQUENCY;
-use super::consts::SAMPLES_PER_FRAME;
 use super::consts::sacd_time_base;
 use super::frame_accumulator::FrameAccumulator;
 use super::misc::symphonia_track_id;
@@ -13,7 +13,9 @@ use super::read::read_sector;
 use super::sacd_disc::SacdDisc;
 use super::sacd_disc::build_metadata_log;
 use super::sacd_error::to_symphonia_error;
+use super::types::CompleteFrame;
 use super::types::PacketTrack;
+use std::collections::VecDeque;
 use symphonia_core::audio::Channels;
 use symphonia_core::codecs::CodecParameters;
 use symphonia_core::codecs::audio::AudioCodecParameters;
@@ -31,6 +33,7 @@ use symphonia_core::packet::Packet;
 use symphonia_core::support_format;
 use symphonia_core::units::{Duration, Time, Timestamp};
 
+/// Symphonia format reader for SACD ISO images.
 pub struct SacdFormatReader<'s> {
     pub(super) reader: MediaSourceStream<'s>,
     pub(super) disc: SacdDisc,
@@ -39,10 +42,27 @@ pub struct SacdFormatReader<'s> {
     pub(super) packet_tracks: Vec<PacketTrack>,
     pub(super) packet_track_index: usize,
     pub(super) pending: FrameAccumulator,
+    pub(super) queued_frames: VecDeque<CompleteFrame>,
     pub(super) metadata: MetadataLog,
 }
 
+impl std::fmt::Debug for SacdFormatReader<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SacdFormatReader")
+            .field("disc", &self.disc)
+            .field("tracks", &self.tracks)
+            .field("packet_track_index", &self.packet_track_index)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'s> SacdFormatReader<'s> {
+    /// Create a format reader by parsing the SACD disc tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SACD tables cannot be read or are
+    /// malformed.
     pub fn try_new(
         mut reader: MediaSourceStream<'s>,
         _opts: FormatOptions,
@@ -61,8 +81,8 @@ impl<'s> SacdFormatReader<'s> {
                     .with_bits_per_sample(1)
                     .with_bits_per_coded_sample(1)
                     .with_channels(Channels::Discrete(u16::from(area.channel_count)))
-                    .with_max_frames_per_packet(SAMPLES_PER_FRAME)
-                    .with_frames_per_block(SAMPLES_PER_FRAME);
+                    .with_max_frames_per_packet(CODED_FRAMES_PER_PACKET)
+                    .with_frames_per_block(CODED_FRAMES_PER_PACKET);
 
                 let mut sym_track = Track::new(sym_id);
                 sym_track
@@ -98,6 +118,7 @@ impl<'s> SacdFormatReader<'s> {
             packet_tracks,
             packet_track_index: 0,
             pending: FrameAccumulator::default(),
+            queued_frames: VecDeque::new(),
             metadata,
         })
     }
@@ -150,32 +171,54 @@ impl FormatReader for SacdFormatReader<'_> {
         self.metadata.metadata()
     }
 
-    /// Only rewind-to-start is supported: any seek target other than
-    /// timestamp/time zero resets to the first packet of the first track,
-    /// and non-zero targets return `OutOfRange`. Per-track random access
-    /// would need an LSN index over variable-length frames and is not
-    /// implemented.
+    /// Only rewind-to-track-start is supported. `Time::ZERO`, timestamp
+    /// zero, and the selected track's start timestamp select that track's
+    /// first packet; other targets return `OutOfRange`. Random access
+    /// inside a track would need an LSN index over variable-length frames
+    /// and is not implemented.
     fn seek(&mut self, _mode: SeekMode, to: SeekTo) -> SymphoniaResult<SeekedTo> {
-        let (track_id, required_ts) = match to {
+        let (requested_track_id, requested_ts) = match to {
             SeekTo::Time { time, track_id } => {
                 if time != Time::ZERO {
                     return seek_error(SeekErrorKind::OutOfRange);
                 }
-                (
-                    track_id.unwrap_or_else(|| self.tracks.first().map(|t| t.id).unwrap_or(0)),
-                    Timestamp::ZERO,
-                )
+                (track_id, None)
             }
-            SeekTo::Timestamp { ts, track_id } => {
-                if ts != Timestamp::ZERO {
-                    return seek_error(SeekErrorKind::OutOfRange);
-                }
-                (track_id, ts)
-            }
+            SeekTo::Timestamp { ts, track_id } => (Some(track_id), Some(ts)),
         };
 
-        self.packet_track_index = 0;
+        let track_index = match requested_track_id {
+            Some(track_id) => self
+                .packet_tracks
+                .iter()
+                .position(|packet_track| packet_track.symphonia_track_id == track_id)
+                .ok_or(SymphoniaError::SeekError(SeekErrorKind::InvalidTrack))?,
+            None if self.packet_tracks.is_empty() => {
+                return seek_error(SeekErrorKind::InvalidTrack);
+            }
+            None => 0,
+        };
+        let packet_track = &self.packet_tracks[track_index];
+        let area = self
+            .disc
+            .areas
+            .get(packet_track.area_index)
+            .ok_or(SymphoniaError::SeekError(SeekErrorKind::InvalidTrack))?;
+        let track = area
+            .tracks
+            .get(packet_track.track_index)
+            .ok_or(SymphoniaError::SeekError(SeekErrorKind::InvalidTrack))?;
+        let track_id = packet_track.symphonia_track_id;
+        let actual_ts = Timestamp::new(track.start_frames as i64);
+        let required_ts = match requested_ts {
+            Some(ts) if ts == Timestamp::ZERO || ts == actual_ts => ts,
+            Some(_) => return seek_error(SeekErrorKind::OutOfRange),
+            None => actual_ts,
+        };
+
+        self.packet_track_index = track_index;
         self.pending = FrameAccumulator::default();
+        self.queued_frames.clear();
         for packet_track in &mut self.packet_tracks {
             let area = self
                 .disc
@@ -193,7 +236,7 @@ impl FormatReader for SacdFormatReader<'_> {
         Ok(SeekedTo {
             track_id,
             required_ts,
-            actual_ts: Timestamp::ZERO,
+            actual_ts,
         })
     }
 
@@ -218,6 +261,11 @@ impl FormatReader for SacdFormatReader<'_> {
                 .get(packet_track.track_index)
                 .ok_or(SymphoniaError::DecodeError("sacd: track index is invalid"))?;
 
+            if let Some(frame) = self.queued_frames.pop_front() {
+                let packet = make_symphonia_packet(packet_track, track, frame);
+                return Ok(Some(packet));
+            }
+
             if packet_track.current_lsn >= packet_track.end_lsn {
                 if let Some(frame) = self.pending.take_if_complete(area) {
                     let packet = make_symphonia_packet(packet_track, track, frame);
@@ -231,9 +279,10 @@ impl FormatReader for SacdFormatReader<'_> {
             read_sector(&mut self.reader, packet_track.current_lsn, &mut sector)?;
             packet_track.current_lsn += 1;
             let last = packet_track.current_lsn >= packet_track.end_lsn;
-            let mut frames = process_audio_sector(&sector, area, track, &mut self.pending, last)
+            let frames = process_audio_sector(&sector, area, &mut self.pending, last)
                 .map_err(to_symphonia_error)?;
-            if let Some(frame) = frames.drain(..).next() {
+            self.queued_frames.extend(frames);
+            if let Some(frame) = self.queued_frames.pop_front() {
                 let packet = make_symphonia_packet(packet_track, track, frame);
                 return Ok(Some(packet));
             }

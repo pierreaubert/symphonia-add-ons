@@ -8,7 +8,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use crate::boxes::{BoxHeader, SliceReader, read_full_box, walk_children};
+use crate::boxes::{BoxHeader, MAX_BOX_PAYLOAD, SliceReader, read_full_box, walk_children};
 use crate::error::IamfMp4Error;
 
 /// One contiguous run of samples: file offsets and sizes in decode order.
@@ -54,6 +54,16 @@ impl SampleTable {
     }
 }
 
+/// Largest expanded per-sample table kept in memory, in samples.
+///
+/// The expanded `u32` size vec gets the same 64 MiB budget as the
+/// largest buffered box payload ([`MAX_BOX_PAYLOAD`]). Without this, a
+/// 12-byte uniform `stsz` could claim `u32::MAX` samples and expand to
+/// a 16 GiB vec before any cross-table check runs. 16M samples at a
+/// 960-sample frame size is over 90 hours of audio per track, so real
+/// files stay far below the bound.
+pub(crate) const MAX_TABLE_SAMPLES: usize = (MAX_BOX_PAYLOAD / 4) as usize;
+
 /// Widen a 32-bit table count for host indexing.
 fn widen_count(value: u32) -> Result<usize, IamfMp4Error> {
     usize::try_from(value)
@@ -70,6 +80,18 @@ fn set_once<T>(slot: &mut Option<T>, value: T, repeated: &'static str) -> Result
     Ok(())
 }
 
+/// Read a version-0 `FullBox` header, rejecting every other version.
+fn read_v0_full_box<'a>(
+    payload: &'a [u8],
+    unsupported: &'static str,
+) -> Result<&'a [u8], IamfMp4Error> {
+    let (version, _, rest) = read_full_box(payload)?;
+    if version != 0 {
+        return Err(IamfMp4Error::Unsupported(unsupported));
+    }
+    Ok(rest)
+}
+
 /// Movie/media header for one track (`mdhd`).
 #[derive(Debug, Clone, Copy)]
 pub struct MediaHeader {
@@ -83,18 +105,22 @@ pub struct MediaHeader {
 pub fn parse_mdhd(payload: &[u8]) -> Result<MediaHeader, IamfMp4Error> {
     let (version, _, rest) = read_full_box(payload)?;
     let mut r = SliceReader::new(rest);
-    if version == 1 {
-        r.skip(16)?; // creation + modification
-        Ok(MediaHeader {
-            timescale: r.u32_be()?,
-            duration: r.u64_be()?,
-        })
-    } else {
-        r.skip(8)?; // creation + modification
-        Ok(MediaHeader {
-            timescale: r.u32_be()?,
-            duration: u64::from(r.u32_be()?),
-        })
+    match version {
+        0 => {
+            r.skip(8)?; // creation + modification
+            Ok(MediaHeader {
+                timescale: r.u32_be()?,
+                duration: u64::from(r.u32_be()?),
+            })
+        }
+        1 => {
+            r.skip(16)?; // creation + modification
+            Ok(MediaHeader {
+                timescale: r.u32_be()?,
+                duration: r.u64_be()?,
+            })
+        }
+        _ => Err(IamfMp4Error::Unsupported("mdhd version")),
     }
 }
 
@@ -196,10 +222,18 @@ impl EditPlan {
         }
     }
 
-    /// Timestamp of the first emitted packet (0 when nothing selected).
+    /// Timestamp of the first emitted packet, including that sample's
+    /// composition offset from `table` (0 when nothing is selected).
     #[must_use]
-    pub fn first_pts(&self) -> i64 {
-        self.segments.first().map_or(0, |s| s.pts_base)
+    pub fn first_pts(&self, table: &SampleTable) -> i64 {
+        let Some(segment) = self.segments.first() else {
+            return 0;
+        };
+        let ctts = usize::try_from(segment.ord_start)
+            .ok()
+            .and_then(|index| table.sample_ctts.get(index).copied())
+            .unwrap_or(0);
+        segment.pts_base + ctts
     }
 }
 
@@ -358,15 +392,15 @@ pub fn parse_mvhd_timescale(payload: &[u8]) -> Result<u32, IamfMp4Error> {
 pub fn parse_stbl<R: Read + Seek>(
     r: &mut R,
     stbl: &BoxHeader,
-    entry_count: usize,
+    entry_map: &[Option<usize>],
 ) -> Result<SampleTable, IamfMp4Error> {
     let end = stbl.end_offset.unwrap_or(u64::MAX);
     r.seek(SeekFrom::Start(stbl.payload_offset))?;
 
     let mut sample_sizes: Option<Vec<u32>> = None;
     let mut chunk_offsets: Option<Vec<u64>> = None;
-    let mut chunk_map: Vec<StscRow> = Vec::new();
-    let mut stts: Vec<(u32, u32)> = Vec::new(); // (sample_count, sample_delta)
+    let mut chunk_map: Option<Vec<StscRow>> = None;
+    let mut stts: Option<Vec<(u32, u32)>> = None; // (sample_count, sample_delta)
     let mut has_sdtp = false;
     let mut has_aux_info = false;
     let mut groups = GroupState::default();
@@ -376,27 +410,49 @@ pub fn parse_stbl<R: Read + Seek>(
     walk_children(r, end, 5, |r, child, _| {
         match &child.typ {
             b"stts" => {
-                stts = parse_stts(&child.read_payload(r)?)?;
+                set_once(
+                    &mut stts,
+                    parse_stts(&child.read_payload(r)?)?,
+                    "multiple time-to-sample tables",
+                )?;
             }
             b"stsc" => {
-                chunk_map = parse_stsc(&child.read_payload(r)?)?;
+                set_once(
+                    &mut chunk_map,
+                    parse_stsc(&child.read_payload(r)?)?,
+                    "multiple sample-to-chunk tables",
+                )?;
             }
             b"stsz" => {
-                sample_sizes = Some(parse_stsz(&child.read_payload(r)?)?);
+                set_once(
+                    &mut sample_sizes,
+                    parse_stsz(&child.read_payload(r)?)?,
+                    "multiple sample size tables",
+                )?;
             }
             b"stz2" => {
-                sample_sizes = Some(parse_stz2(&child.read_payload(r)?)?);
+                set_once(
+                    &mut sample_sizes,
+                    parse_stz2(&child.read_payload(r)?)?,
+                    "multiple sample size tables",
+                )?;
             }
             b"stco" => {
-                chunk_offsets = Some(
+                set_once(
+                    &mut chunk_offsets,
                     parse_stco(&child.read_payload(r)?)?
                         .into_iter()
                         .map(u64::from)
                         .collect(),
-                );
+                    "multiple chunk offset tables",
+                )?;
             }
             b"co64" => {
-                chunk_offsets = Some(parse_co64(&child.read_payload(r)?)?);
+                set_once(
+                    &mut chunk_offsets,
+                    parse_co64(&child.read_payload(r)?)?,
+                    "multiple chunk offset tables",
+                )?;
             }
             b"sdtp" => has_sdtp = true,
             b"stss" => {
@@ -431,11 +487,11 @@ pub fn parse_stbl<R: Read + Seek>(
         groups,
         sample_sizes,
         chunk_offsets,
-        &chunk_map,
-        stts,
+        chunk_map.as_deref().unwrap_or(&[]),
+        stts.unwrap_or_default(),
         sync_samples,
         ctts,
-        entry_count,
+        entry_map,
     )
 }
 
@@ -451,7 +507,7 @@ fn finish_table(
     stts: Vec<(u32, u32)>,
     sync_samples: Option<Vec<u32>>,
     ctts: Option<Vec<(u32, i64)>>,
-    entry_count: usize,
+    entry_map: &[Option<usize>],
 ) -> Result<SampleTable, IamfMp4Error> {
     if has_sdtp {
         return Err(IamfMp4Error::Unsupported(
@@ -478,7 +534,7 @@ fn finish_table(
     if chunk_map.is_empty() && (!offsets.is_empty() || !sizes.is_empty()) {
         return Err(IamfMp4Error::MissingBox("stbl/stsc"));
     }
-    let runs = expand_runs(&offsets, chunk_map, &sizes, entry_count)?;
+    let runs = expand_runs(&offsets, chunk_map, &sizes, entry_map)?;
 
     let (stts_count, duration) = stts_totals(&stts)?;
     let sample_count = u64::try_from(sizes.len())
@@ -540,12 +596,25 @@ fn expand_ctts(ctts: Option<Vec<(u32, i64)>>, sample_count: u64) -> Result<Vec<i
     let Some(rows) = ctts else {
         return Ok(Vec::new());
     };
-    let mut offsets = Vec::new();
+    let capacity = usize::try_from(sample_count)
+        .ok()
+        .ok_or(IamfMp4Error::BadSampleTable("sample count overflow"))?;
+    let mut offsets = Vec::with_capacity(capacity);
+    let mut total = 0u64;
     for &(count, offset) in &rows {
-        let count = widen_count(count)?;
-        offsets.extend(std::iter::repeat_n(offset, count));
+        // Reject on the running total before expanding: one row claiming
+        // more samples than the table holds must not materialize first.
+        total = total
+            .checked_add(u64::from(count))
+            .ok_or(IamfMp4Error::BadSampleTable("ctts count overflow"))?;
+        if total > sample_count {
+            return Err(IamfMp4Error::BadSampleTable(
+                "ctts sample count disagrees with stsz",
+            ));
+        }
+        offsets.extend(std::iter::repeat_n(offset, widen_count(count)?));
     }
-    if u64::try_from(offsets.len()).ok() != Some(sample_count) {
+    if total != sample_count {
         return Err(IamfMp4Error::BadSampleTable(
             "ctts sample count disagrees with stsz",
         ));
@@ -612,7 +681,17 @@ fn expand_roll(
     };
     let descriptions = roll_descriptions.ok_or(IamfMp4Error::MissingBox("stbl/sgpd"))?;
     let mut roll = Vec::with_capacity(sizes.len());
+    let mut total = 0usize;
     for &(count, index) in &rows {
+        // Reject on the running total before expanding, as in `ctts`.
+        total = total
+            .checked_add(widen_count(count)?)
+            .ok_or(IamfMp4Error::BadSampleTable("sample group count overflow"))?;
+        if total > sizes.len() {
+            return Err(IamfMp4Error::BadSampleTable(
+                "sample grouping does not cover all samples",
+            ));
+        }
         // Description indices are 1-based; 0 is never valid.
         let distance = usize::try_from(index)
             .ok()
@@ -621,8 +700,7 @@ fn expand_roll(
             .ok_or(IamfMp4Error::BadSampleTable(
                 "sample group references unknown description",
             ))?;
-        let count = widen_count(count)?;
-        roll.extend(std::iter::repeat_n(distance, count));
+        roll.extend(std::iter::repeat_n(distance, widen_count(count)?));
     }
     if roll.len() != sizes.len() {
         return Err(IamfMp4Error::BadSampleTable(
@@ -682,7 +760,7 @@ fn expand_runs(
     offsets: &[u64],
     chunk_map: &[StscRow],
     sizes: &[u32],
-    entry_count: usize,
+    entry_map: &[Option<usize>],
 ) -> Result<Vec<SampleRun>, IamfMp4Error> {
     let mut runs = Vec::with_capacity(offsets.len());
     let mut sample_idx = 0usize;
@@ -694,12 +772,14 @@ fn expand_runs(
         let (per_chunk, desc) = chunk_row(chunk_map, chunk_no).ok_or(
             IamfMp4Error::BadSampleTable("stsc does not cover all chunks"),
         )?;
+        // `desc` is a 1-based position in the original `stsd`; resolve
+        // it through the entry map so ignored entries keep their slot.
         let entry_idx = usize::try_from(desc)
             .ok()
-            .filter(|&d| d >= 1 && d <= entry_count)
-            .map(|d| d - 1)
+            .and_then(|d| d.checked_sub(1))
+            .and_then(|i| entry_map.get(i).copied().flatten())
             .ok_or(IamfMp4Error::BadSampleTable(
-                "stsc references unknown sample entry",
+                "stsc references unknown or ignored sample entry",
             ))?;
         let end_idx = sample_idx
             .checked_add(widen_count(per_chunk)?)
@@ -753,7 +833,7 @@ fn stts_totals(stts: &[(u32, u32)]) -> Result<(u64, u64), IamfMp4Error> {
 }
 
 fn parse_stts(payload: &[u8]) -> Result<Vec<(u32, u32)>, IamfMp4Error> {
-    let (_, _, rest) = read_full_box(payload)?;
+    let rest = read_v0_full_box(payload, "stts version")?;
     let mut r = SliceReader::new(rest);
     let entries = widen_count(r.u32_be()?)?;
     let mut out = Vec::with_capacity(entries.min(1024));
@@ -834,7 +914,7 @@ impl GroupState {
 }
 
 fn parse_stsc(payload: &[u8]) -> Result<Vec<StscRow>, IamfMp4Error> {
-    let (_, _, rest) = read_full_box(payload)?;
+    let rest = read_v0_full_box(payload, "stsc version")?;
     let mut r = SliceReader::new(rest);
     let entries = widen_count(r.u32_be()?)?;
     let mut out = Vec::with_capacity(entries.min(1024));
@@ -853,10 +933,13 @@ fn parse_stsc(payload: &[u8]) -> Result<Vec<StscRow>, IamfMp4Error> {
 }
 
 fn parse_stsz(payload: &[u8]) -> Result<Vec<u32>, IamfMp4Error> {
-    let (_, _, rest) = read_full_box(payload)?;
+    let rest = read_v0_full_box(payload, "stsz version")?;
     let mut r = SliceReader::new(rest);
     let default_size = r.u32_be()?;
     let count = widen_count(r.u32_be()?)?;
+    if count > MAX_TABLE_SAMPLES {
+        return Err(IamfMp4Error::BadSampleTable("stsz sample count too large"));
+    }
     if default_size != 0 {
         return Ok(vec![default_size; count]);
     }
@@ -868,11 +951,14 @@ fn parse_stsz(payload: &[u8]) -> Result<Vec<u32>, IamfMp4Error> {
 }
 
 fn parse_stz2(payload: &[u8]) -> Result<Vec<u32>, IamfMp4Error> {
-    let (_, _, rest) = read_full_box(payload)?;
+    let rest = read_v0_full_box(payload, "stz2 version")?;
     let mut r = SliceReader::new(rest);
     r.skip(3)?; // reserved
     let field_size = r.u8()?;
     let count = widen_count(r.u32_be()?)?;
+    if count > MAX_TABLE_SAMPLES {
+        return Err(IamfMp4Error::BadSampleTable("stz2 sample count too large"));
+    }
     let mut out = Vec::with_capacity(count.min(1 << 20));
     match field_size {
         4 => {
@@ -901,7 +987,7 @@ fn parse_stz2(payload: &[u8]) -> Result<Vec<u32>, IamfMp4Error> {
 }
 
 fn parse_stco(payload: &[u8]) -> Result<Vec<u32>, IamfMp4Error> {
-    let (_, _, rest) = read_full_box(payload)?;
+    let rest = read_v0_full_box(payload, "stco version")?;
     let mut r = SliceReader::new(rest);
     let entries = widen_count(r.u32_be()?)?;
     let mut out = Vec::with_capacity(entries.min(1 << 20));
@@ -912,7 +998,7 @@ fn parse_stco(payload: &[u8]) -> Result<Vec<u32>, IamfMp4Error> {
 }
 
 fn parse_co64(payload: &[u8]) -> Result<Vec<u64>, IamfMp4Error> {
-    let (_, _, rest) = read_full_box(payload)?;
+    let rest = read_v0_full_box(payload, "co64 version")?;
     let mut r = SliceReader::new(rest);
     let entries = widen_count(r.u32_be()?)?;
     let mut out = Vec::with_capacity(entries.min(1 << 20));
@@ -920,4 +1006,183 @@ fn parse_co64(payload: &[u8]) -> Result<Vec<u64>, IamfMp4Error> {
         out.push(r.u64_be()?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::{
+        BoxHeader, IamfMp4Error, expand_ctts, expand_roll, parse_co64, parse_mdhd, parse_stbl,
+        parse_stco, parse_stsc, parse_stsz, parse_stts, parse_stz2,
+    };
+
+    fn stsz_uniform_payload(default_size: u32, count: u32) -> Vec<u8> {
+        let mut payload = vec![0, 0, 0, 0]; // FullBox header
+        payload.extend(default_size.to_be_bytes());
+        payload.extend(count.to_be_bytes());
+        payload
+    }
+
+    #[test]
+    fn stsz_uniform_small_count_expands() {
+        assert_eq!(parse_stsz(&stsz_uniform_payload(5, 3)).unwrap(), [5, 5, 5]);
+    }
+
+    /// One sample past the 64 MiB expanded-table budget (16M u32 sizes):
+    /// a 12-byte `stsz` must not expand into an unbounded vec.
+    #[test]
+    fn stsz_uniform_huge_count_is_rejected() {
+        assert!(
+            parse_stsz(&stsz_uniform_payload(5, 16_777_217)).is_err(),
+            "uniform stsz count past the expanded-size budget must be rejected"
+        );
+    }
+
+    fn full_box(version: u8, body: &[u8]) -> Vec<u8> {
+        let mut payload = vec![version, 0, 0, 0];
+        payload.extend_from_slice(body);
+        payload
+    }
+
+    #[test]
+    fn unknown_full_box_versions_are_rejected() {
+        let zero_count = 0u32.to_be_bytes();
+        assert!(matches!(
+            parse_stts(&full_box(7, &zero_count)),
+            Err(IamfMp4Error::Unsupported("stts version"))
+        ));
+        assert!(matches!(
+            parse_stsc(&full_box(7, &zero_count)),
+            Err(IamfMp4Error::Unsupported("stsc version"))
+        ));
+
+        let mut stsz_body = 0u32.to_be_bytes().to_vec();
+        stsz_body.extend_from_slice(&zero_count);
+        assert!(matches!(
+            parse_stsz(&full_box(7, &stsz_body)),
+            Err(IamfMp4Error::Unsupported("stsz version"))
+        ));
+
+        let mut stz2_body = vec![0, 0, 0, 8];
+        stz2_body.extend_from_slice(&zero_count);
+        assert!(matches!(
+            parse_stz2(&full_box(7, &stz2_body)),
+            Err(IamfMp4Error::Unsupported("stz2 version"))
+        ));
+        assert!(matches!(
+            parse_stco(&full_box(7, &zero_count)),
+            Err(IamfMp4Error::Unsupported("stco version"))
+        ));
+        assert!(matches!(
+            parse_co64(&full_box(7, &zero_count)),
+            Err(IamfMp4Error::Unsupported("co64 version"))
+        ));
+
+        let mut mdhd_body = vec![0; 8];
+        mdhd_body.extend_from_slice(&48_000u32.to_be_bytes());
+        mdhd_body.extend_from_slice(&960u32.to_be_bytes());
+        assert!(matches!(
+            parse_mdhd(&full_box(7, &mdhd_body)),
+            Err(IamfMp4Error::Unsupported("mdhd version"))
+        ));
+    }
+
+    fn bx(typ: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 8);
+        let size = u32::try_from(payload.len() + 8).expect("test box fits in u32");
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(&typ);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn full_bx(typ: [u8; 4], body: &[u8]) -> Vec<u8> {
+        bx(typ, &full_box(0, body))
+    }
+
+    fn parse_minimal_stbl(payload: &[u8]) -> Result<super::SampleTable, IamfMp4Error> {
+        let bytes = bx(*b"stbl", payload);
+        let mut cursor = Cursor::new(bytes);
+        let header = BoxHeader::read(&mut cursor)?.expect("stbl header");
+        parse_stbl(&mut cursor, &header, &[])
+    }
+
+    #[test]
+    fn duplicate_sample_tables_are_rejected() {
+        let zero_count = 0u32.to_be_bytes();
+        let timing_table = full_bx(*b"stts", &zero_count);
+        assert!(matches!(
+            parse_minimal_stbl(&[timing_table.clone(), timing_table].concat()),
+            Err(IamfMp4Error::MalformedBox(
+                "stbl",
+                "multiple time-to-sample tables"
+            ))
+        ));
+
+        let chunk_mapping = full_bx(*b"stsc", &zero_count);
+        assert!(matches!(
+            parse_minimal_stbl(&[chunk_mapping.clone(), chunk_mapping].concat()),
+            Err(IamfMp4Error::MalformedBox(
+                "stbl",
+                "multiple sample-to-chunk tables"
+            ))
+        ));
+
+        let mut plain_sizes_body = 0u32.to_be_bytes().to_vec();
+        plain_sizes_body.extend_from_slice(&zero_count);
+        let plain_sizes = full_bx(*b"stsz", &plain_sizes_body);
+        let mut compact_sizes_body = vec![0, 0, 0, 8];
+        compact_sizes_body.extend_from_slice(&zero_count);
+        let compact_sizes = full_bx(*b"stz2", &compact_sizes_body);
+        assert!(matches!(
+            parse_minimal_stbl(&[plain_sizes, compact_sizes].concat()),
+            Err(IamfMp4Error::MalformedBox(
+                "stbl",
+                "multiple sample size tables"
+            ))
+        ));
+
+        let offsets32 = full_bx(*b"stco", &zero_count);
+        let offsets64 = full_bx(*b"co64", &zero_count);
+        assert!(matches!(
+            parse_minimal_stbl(&[offsets32, offsets64].concat()),
+            Err(IamfMp4Error::MalformedBox(
+                "stbl",
+                "multiple chunk offset tables"
+            ))
+        ));
+    }
+
+    #[test]
+    fn expand_ctts_requires_exact_partition() {
+        assert_eq!(
+            expand_ctts(Some(vec![(2, 7), (1, 9)]), 3).unwrap(),
+            [7, 7, 9]
+        );
+        // A single row claiming far more samples than the table holds is
+        // rejected on its running total, before expansion.
+        assert!(
+            expand_ctts(Some(vec![(10_000_000, 7)]), 3).is_err(),
+            "row count past the sample total must be rejected"
+        );
+        assert!(
+            expand_ctts(Some(vec![(2, 7), (2, 9)]), 3).is_err(),
+            "rows must partition the samples exactly"
+        );
+    }
+
+    #[test]
+    fn expand_roll_requires_exact_partition() {
+        let sbgp = Some((*b"roll", vec![(2, 1), (1, 1)]));
+        assert_eq!(
+            expand_roll(sbgp, Some(vec![-2]), &[10, 20, 30]).unwrap(),
+            [-2, -2, -2]
+        );
+        let sbgp = Some((*b"roll", vec![(10_000_000, 1)]));
+        assert!(
+            expand_roll(sbgp, Some(vec![-2]), &[10, 20, 30]).is_err(),
+            "row count past the sample total must be rejected"
+        );
+    }
 }

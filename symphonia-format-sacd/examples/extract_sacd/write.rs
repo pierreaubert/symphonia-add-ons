@@ -68,10 +68,10 @@ pub(super) fn write_track_as_wav<W: Write + Seek, R: std::io::Read + Seek>(
             }
         }
         SacdFrameFormat::Dsd3In14 | SacdFrameFormat::Dsd3In16 => {
-            write_packet_as_wav(first_packet, &mut converter, &mut wav, &mut scratch)?;
+            write_packet_as_wav(&first_packet, &mut converter, &mut wav, &mut scratch)?;
             frames += 1;
             while let Some(packet) = packets.next_packet()? {
-                write_packet_as_wav(packet, &mut converter, &mut wav, &mut scratch)?;
+                write_packet_as_wav(&packet, &mut converter, &mut wav, &mut scratch)?;
                 frames += 1;
             }
         }
@@ -82,7 +82,7 @@ pub(super) fn write_track_as_wav<W: Write + Seek, R: std::io::Read + Seek>(
 }
 
 pub(super) fn write_packet_as_wav<W: Write + Seek>(
-    packet: SacdPacket,
+    packet: &SacdPacket,
     converter: &mut DsdPcmConverter,
     wav: &mut WavWriter<W>,
     scratch: &mut Vec<u8>,
@@ -110,8 +110,14 @@ pub(super) fn write_wav_header<W: Write>(
 ) -> std::io::Result<()> {
     let channels = channels.max(1);
     let sample_rate = sample_rate.max(1);
-    let byte_rate = sample_rate * u32::from(channels) * encoding.bytes_per_sample() as u32;
-    let block_align = u16::from(channels) * encoding.bytes_per_sample() as u16;
+    let bytes_per_sample = encoding.bytes_per_sample();
+    let byte_rate = sample_rate
+        * u32::from(channels)
+        * u32::try_from(bytes_per_sample)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    let block_align = u16::from(channels)
+        * u16::try_from(bytes_per_sample)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
     let fmt_len = encoding.fmt_len();
     let riff_len = encoding.riff_overhead().saturating_add(data_len);
 

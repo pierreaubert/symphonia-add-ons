@@ -130,11 +130,12 @@ pub(super) fn parse_entropy_vars(data: &[u8], flags: u32) -> Result<EntropyVars>
 
     let mut entropy = EntropyVars::default();
 
-    for ch in 0..if is_mono(flags) { 1 } else { 2 } {
-        for median in 0..3 {
+    let channels = if is_mono(flags) { 1 } else { 2 };
+    for (ch, medians) in entropy.median.iter_mut().enumerate().take(channels) {
+        for (median, slot) in medians.iter_mut().enumerate() {
             let pos = ch * 6 + median * 2;
             let log = u16::from_le_bytes([data[pos], data[pos + 1]]);
-            entropy.median[ch][median] = wp_exp2s(i32::from(log)) as u32;
+            *slot = wp_exp2s(i32::from(log)) as u32;
         }
     }
 

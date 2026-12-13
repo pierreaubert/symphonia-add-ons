@@ -25,7 +25,7 @@ use symphonia_core::io::{BufReader, ReadBytes};
 use symphonia_core::packet::PacketRef;
 use symphonia_core::support_audio_codec;
 
-/// WavPack decoder.
+/// `WavPack` decoder.
 pub struct WavPackDecoder {
     pub(super) params: AudioCodecParameters,
     pub(super) matroska_version: Option<u16>,
@@ -36,7 +36,21 @@ pub struct WavPackDecoder {
     pub(super) dsd_scratch: DsdScratch,
 }
 
+impl std::fmt::Debug for WavPackDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WavPackDecoder")
+            .field("params", &self.params)
+            .finish_non_exhaustive()
+    }
+}
+
 impl WavPackDecoder {
+    /// Create a `WavPack` decoder from Symphonia codec parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the codec, sample rate, or channel layout is
+    /// missing or unsupported.
     pub fn try_new(params: &AudioCodecParameters, _opts: &AudioDecoderOptions) -> Result<Self> {
         if params.codec != CODEC_ID_WAVPACK {
             return unsupported_error("wavpack: invalid codec");
@@ -197,7 +211,7 @@ impl AudioDecoder for WavPackDecoder {
     }
 
     fn finalize(&mut self) -> FinalizeResult {
-        Default::default()
+        FinalizeResult::default()
     }
 
     fn last_decoded(&self) -> symphonia_core::audio::GenericAudioBufferRef<'_> {

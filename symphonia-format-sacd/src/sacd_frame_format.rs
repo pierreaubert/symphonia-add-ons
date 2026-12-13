@@ -12,6 +12,7 @@ pub enum SacdFrameFormat {
 }
 
 impl SacdFrameFormat {
+    #[must_use]
     pub fn is_dst(self) -> bool {
         matches!(self, Self::Dst)
     }

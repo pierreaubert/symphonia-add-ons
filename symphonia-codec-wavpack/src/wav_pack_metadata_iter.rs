@@ -2,6 +2,7 @@
 
 use super::consts::ID_LARGE;
 use super::consts::ID_ODD_SIZE;
+use super::consts::ID_OPTIONAL_DATA;
 use super::consts::ID_UNIQUE;
 use super::consts::WAVPACK_HEADER_LEN;
 use super::types::WavPackBlock;
@@ -11,6 +12,7 @@ use symphonia_core::errors::{Result, decode_error};
 pub(super) struct WavPackMetadataIter<'a> {
     pub(super) data: &'a [u8],
     pub(super) pos: usize,
+    seen_ids: u64,
 }
 
 impl<'a> WavPackMetadataIter<'a> {
@@ -19,7 +21,11 @@ impl<'a> WavPackMetadataIter<'a> {
     }
 
     pub(super) fn new_data(data: &'a [u8]) -> Self {
-        WavPackMetadataIter { data, pos: 0 }
+        WavPackMetadataIter {
+            data,
+            pos: 0,
+            seen_ids: 0,
+        }
     }
 }
 
@@ -27,8 +33,13 @@ impl<'a> Iterator for WavPackMetadataIter<'a> {
     type Item = Result<WavPackMetadata<'a>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.data.len().saturating_sub(self.pos) < 2 {
+        let remaining = self.data.len().saturating_sub(self.pos);
+        if remaining == 0 {
             return None;
+        }
+        if remaining < 2 {
+            self.pos = self.data.len();
+            return Some(decode_error("wavpack: truncated metadata header"));
         }
 
         let mut id = self.data[self.pos];
@@ -68,8 +79,20 @@ impl<'a> Iterator for WavPackMetadataIter<'a> {
         let data = &self.data[self.pos..self.pos + byte_len];
         self.pos += padded_len;
 
+        let unique_id = id & ID_UNIQUE;
+        if unique_id & ID_OPTIONAL_DATA == 0 && unique_id != 0 && !(2..=0x0e).contains(&unique_id) {
+            return Some(decode_error("wavpack: unknown metadata id"));
+        }
+        if unique_id != 0 {
+            let bit = 1u64 << unique_id;
+            if self.seen_ids & bit != 0 {
+                return Some(decode_error("wavpack: duplicate metadata id"));
+            }
+            self.seen_ids |= bit;
+        }
+
         Some(Ok(WavPackMetadata {
-            id: id & ID_UNIQUE,
+            id: unique_id,
             data,
         }))
     }

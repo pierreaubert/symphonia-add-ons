@@ -83,6 +83,47 @@ impl<'a> WavPackBitReader<'a> {
         }
     }
 
+    /// Read a raw unary ones count (ones terminated by a zero bit),
+    /// mirroring libwavpack's `for (cbits = 0; cbits < 33 && getbit();
+    /// ++cbits)` loops. 33 ones is its end-of-stream marker.
+    pub(super) fn read_unary_ones(&mut self) -> Result<u32> {
+        let mut ones = 0;
+
+        while ones < 33 && self.read_bit()? != 0 {
+            ones += 1;
+        }
+
+        if ones == 33 {
+            return decode_error("wavpack: invalid ones count");
+        }
+
+        Ok(ones)
+    }
+
+    /// Expand a unary bit-count into a value: for `cbits < 2` the value
+    /// is `cbits` itself, otherwise `cbits - 1` payload bits follow
+    /// (LSB first) with an implicit top bit at `1 << (cbits - 1)`.
+    /// This is libwavpack's `for (mask = 1, acc = 0; --cbits; mask <<= 1)
+    /// ... acc |= mask` expansion.
+    pub(super) fn read_unary_value(&mut self, cbits: u32) -> Result<u32> {
+        if cbits < 2 {
+            return Ok(cbits);
+        }
+
+        let mut mask = 1u32;
+        let mut value = 0u32;
+
+        for _ in 1..cbits {
+            if self.read_bit()? != 0 {
+                value |= mask;
+            }
+
+            mask <<= 1;
+        }
+
+        Ok(value | mask)
+    }
+
     pub(super) fn read_limited_ones(&mut self) -> Result<u32> {
         let mut ones = 0;
 
@@ -95,26 +136,11 @@ impl<'a> WavPackBitReader<'a> {
         }
 
         if ones == LIMIT_ONES {
-            let cbits = self.read_limited_ones()?;
-
-            ones = if cbits < 2 {
-                cbits
-            } else {
-                let mut mask = 1;
-                let mut value = 0;
-
-                for _ in 1..cbits {
-                    if self.read_bit()? != 0 {
-                        value |= mask;
-                    }
-
-                    mask <<= 1;
-                }
-
-                value | mask
-            };
-
-            ones += LIMIT_ONES;
+            // The escape count is a raw unary count, not another
+            // limited-ones value: a count of exactly LIMIT_ONES here
+            // means a 16-bit value follows, it does not recurse.
+            let cbits = self.read_unary_ones()?;
+            ones = self.read_unary_value(cbits)? + LIMIT_ONES;
         }
 
         Ok(ones)

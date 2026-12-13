@@ -58,6 +58,12 @@ pub struct IamfTrackConfig {
     pub codec_config: CodecConfig,
     /// Parsed sample entries in `stsd` order.
     pub entries: Vec<TrackEntry>,
+    /// Maps each original `stsd` position (0-based) to its index in
+    /// `entries`. `None` marks an entry that was ignored per spec
+    /// (unknown `iacb` version); `stsc`/`tfhd` indices are positional in
+    /// the original table, so they must resolve through this map instead
+    /// of being renumbered by filtering.
+    pub(crate) entry_map: Vec<Option<usize>>,
     /// Track timescale from `mdia/mdhd` (media units per second).
     pub timescale: u32,
     /// Raw edit entries from `edts/elst` (empty when absent).
@@ -237,7 +243,7 @@ pub fn parse_trak<R: Read + Seek>(
 ) -> Result<IamfTrackConfig, IamfMp4Error> {
     let end = trak.end_offset.unwrap_or(u64::MAX);
     r.seek(SeekFrom::Start(trak.payload_offset))?;
-    let mut tkhd_id = 0u32;
+    let mut tkhd_id: Option<u32> = None;
     let mut mdhd: Option<Vec<u8>> = None;
     let mut elst: Option<Vec<u8>> = None;
     let mut stbl: Option<BoxHeader> = None;
@@ -245,14 +251,20 @@ pub fn parse_trak<R: Read + Seek>(
     walk_children(r, end, 1, |r, child, depth| {
         match &child.typ {
             b"tkhd" => {
+                if tkhd_id.is_some() {
+                    return Err(IamfMp4Error::MalformedBox("trak", "multiple tkhd boxes"));
+                }
                 let payload = child.read_payload(r)?;
-                tkhd_id = parse_tkhd_id(&payload)?;
+                tkhd_id = Some(parse_tkhd_id(&payload)?);
             }
             b"edts" => {
                 let edts_end = child.end_offset.unwrap_or(u64::MAX);
                 r.seek(SeekFrom::Start(child.payload_offset))?;
                 walk_children(r, edts_end, depth + 1, |r, edts_child, _| {
                     if &edts_child.typ == b"elst" {
+                        if elst.is_some() {
+                            return Err(IamfMp4Error::MalformedBox("edts", "multiple elst boxes"));
+                        }
                         elst = Some(edts_child.read_payload(r)?);
                     } else {
                         edts_child.skip(r)?;
@@ -266,6 +278,12 @@ pub fn parse_trak<R: Read + Seek>(
                 walk_children(r, child_end, depth + 1, |r, mdia_child, depth| {
                     match &mdia_child.typ {
                         b"mdhd" => {
+                            if mdhd.is_some() {
+                                return Err(IamfMp4Error::MalformedBox(
+                                    "mdia",
+                                    "multiple mdhd boxes",
+                                ));
+                            }
                             mdhd = Some(mdia_child.read_payload(r)?);
                         }
                         b"minf" => {
@@ -273,6 +291,12 @@ pub fn parse_trak<R: Read + Seek>(
                             r.seek(SeekFrom::Start(mdia_child.payload_offset))?;
                             walk_children(r, minf_end, depth + 1, |r, minf_child, _| {
                                 if &minf_child.typ == b"stbl" {
+                                    if stbl.is_some() {
+                                        return Err(IamfMp4Error::MalformedBox(
+                                            "minf",
+                                            "multiple stbl boxes",
+                                        ));
+                                    }
                                     stbl = Some(*minf_child);
                                 } else {
                                     minf_child.skip(r)?;
@@ -300,11 +324,11 @@ pub fn parse_trak<R: Read + Seek>(
         None => Vec::new(),
     };
     let stbl_header = stbl.ok_or(IamfMp4Error::MissingBox("trak/minf/stbl"))?;
-    let entries = parse_stsd_entries(r, &stbl_header)?;
+    let (entries, entry_map) = parse_stsd_entries(r, &stbl_header)?;
     if entries.is_empty() {
         return Err(IamfMp4Error::MissingBox("trak/minf/stbl/stsd/iacb"));
     }
-    let sample_table = parse_stbl(r, &stbl_header, entries.len())?;
+    let sample_table = parse_stbl(r, &stbl_header, &entry_map)?;
     validate_roll(&sample_table, &entries)?;
     let codec_config = entries[0].codec_config.clone();
     // Identity placeholder: the reader recomputes the real plan after
@@ -312,9 +336,10 @@ pub fn parse_trak<R: Read + Seek>(
     let edit_plan = EditPlan::identity(&sample_table);
     Ok(IamfTrackConfig {
         track_number,
-        tkhd_id,
+        tkhd_id: tkhd_id.unwrap_or(0),
         codec_config,
         entries,
+        entry_map,
         timescale: media.timescale,
         edits,
         edit_plan,
@@ -326,10 +351,10 @@ pub fn parse_trak<R: Read + Seek>(
 fn parse_tkhd_id(payload: &[u8]) -> Result<u32, IamfMp4Error> {
     let (version, _, rest) = read_full_box(payload)?;
     let mut r = SliceReader::new(rest);
-    if version == 1 {
-        r.skip(16)?; // creation + modification
-    } else {
-        r.skip(8)?;
+    match version {
+        0 => r.skip(8)?,  // creation + modification
+        1 => r.skip(16)?, // creation + modification
+        _ => return Err(IamfMp4Error::Unsupported("tkhd version")),
     }
     r.u32_be()
 }
@@ -343,10 +368,11 @@ fn parse_tkhd_id(payload: &[u8]) -> Result<u32, IamfMp4Error> {
 fn parse_stsd_entries<R: Read + Seek>(
     r: &mut R,
     stbl: &BoxHeader,
-) -> Result<Vec<TrackEntry>, IamfMp4Error> {
+) -> Result<(Vec<TrackEntry>, Vec<Option<usize>>), IamfMp4Error> {
     let end = stbl.end_offset.unwrap_or(u64::MAX);
     r.seek(SeekFrom::Start(stbl.payload_offset))?;
     let mut entries = Vec::new();
+    let mut entry_map = Vec::new();
     walk_children(r, end, 4, |r, child, _| {
         if &child.typ == b"stsd" {
             let payload = child.read_payload(r)?;
@@ -378,8 +404,12 @@ fn parse_stsd_entries<R: Read + Seek>(
                         "non-iamf sample entry in IAMF track",
                     ));
                 }
-                if let Some(entry) = parse_iamf_entry(entry_bytes)? {
-                    entries.push(entry);
+                match parse_iamf_entry(entry_bytes)? {
+                    Some(entry) => {
+                        entry_map.push(Some(entries.len()));
+                        entries.push(entry);
+                    }
+                    None => entry_map.push(None),
                 }
             }
         } else {
@@ -387,7 +417,7 @@ fn parse_stsd_entries<R: Read + Seek>(
         }
         Ok(true)
     })?;
-    Ok(entries)
+    Ok((entries, entry_map))
 }
 
 /// Parse one `iamf` entry payload (after the 8-byte box header):
@@ -516,4 +546,81 @@ fn parse_schm(payload: &[u8]) -> Result<(String, u32), IamfMp4Error> {
         String::from_utf8_lossy(&scheme).into_owned(),
         scheme_version,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::{BoxHeader, IamfMp4Error, parse_tkhd_id, parse_trak};
+
+    fn bx(typ: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 8);
+        let size = u32::try_from(payload.len() + 8).expect("test box fits in u32");
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(&typ);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn full_box(typ: [u8; 4], version: u8, body: &[u8]) -> Vec<u8> {
+        let mut payload = vec![version, 0, 0, 0];
+        payload.extend_from_slice(body);
+        bx(typ, &payload)
+    }
+
+    fn parse_minimal_trak(payload: &[u8]) -> Result<super::IamfTrackConfig, IamfMp4Error> {
+        let bytes = bx(*b"trak", payload);
+        let mut cursor = Cursor::new(bytes);
+        let header = BoxHeader::read(&mut cursor)?.expect("trak header");
+        parse_trak(&mut cursor, &header, 1)
+    }
+
+    #[test]
+    fn tkhd_unknown_version_is_rejected() {
+        let mut payload = vec![7, 0, 0, 0];
+        payload.extend_from_slice(&[0; 8]);
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        assert!(matches!(
+            parse_tkhd_id(&payload),
+            Err(IamfMp4Error::Unsupported("tkhd version"))
+        ));
+    }
+
+    #[test]
+    fn duplicate_singleton_track_boxes_are_rejected() {
+        let mut tkhd_body = vec![0; 8];
+        tkhd_body.extend_from_slice(&1u32.to_be_bytes());
+        let tkhd = full_box(*b"tkhd", 0, &tkhd_body);
+        let payload = [tkhd.clone(), tkhd].concat();
+        assert!(matches!(
+            parse_minimal_trak(&payload),
+            Err(IamfMp4Error::MalformedBox("trak", "multiple tkhd boxes"))
+        ));
+
+        let elst = full_box(*b"elst", 0, &0u32.to_be_bytes());
+        let payload = bx(*b"edts", &[elst.clone(), elst].concat());
+        assert!(matches!(
+            parse_minimal_trak(&payload),
+            Err(IamfMp4Error::MalformedBox("edts", "multiple elst boxes"))
+        ));
+
+        let mut mdhd_body = vec![0; 8];
+        mdhd_body.extend_from_slice(&48_000u32.to_be_bytes());
+        mdhd_body.extend_from_slice(&960u32.to_be_bytes());
+        let mdhd = full_box(*b"mdhd", 0, &mdhd_body);
+        let payload = bx(*b"mdia", &[mdhd.clone(), mdhd].concat());
+        assert!(matches!(
+            parse_minimal_trak(&payload),
+            Err(IamfMp4Error::MalformedBox("mdia", "multiple mdhd boxes"))
+        ));
+
+        let stbl = bx(*b"stbl", &[]);
+        let minf = bx(*b"minf", &[stbl.clone(), stbl].concat());
+        let payload = bx(*b"mdia", &minf);
+        assert!(matches!(
+            parse_minimal_trak(&payload),
+            Err(IamfMp4Error::MalformedBox("minf", "multiple stbl boxes"))
+        ));
+    }
 }

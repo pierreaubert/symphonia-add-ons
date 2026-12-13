@@ -31,17 +31,17 @@ pub(super) fn decode_dst_chunk_to_wav<W: Write + Seek>(
                 let decoder = decoder
                     .as_mut()
                     .map_err(|err| SacdError::DstDecode(err.clone()))?;
-                let mut decoded = vec![0u8; decoded_frame_bytes];
+                let mut dsd_frame = vec![0u8; decoded_frame_bytes];
                 let written = decoder
-                    .decode_frame(encoded, &mut decoded)
+                    .decode_frame(encoded, &mut dsd_frame)
                     .map_err(|err| SacdError::DstDecode(err.to_string()))?;
                 if written % channel_count != 0 {
                     return Err(SacdError::DstDecode(
                         "decoded frame is not channel aligned".to_string(),
                     ));
                 }
-                decoded.truncate(written);
-                Ok(decoded)
+                dsd_frame.truncate(written);
+                Ok(dsd_frame)
             },
         )
         .collect();
@@ -97,7 +97,7 @@ impl<W: Write + Seek> WavWriter<W> {
     pub(super) fn finalize(mut self) -> ExampleResult<W> {
         self.writer.seek(SeekFrom::Start(0))?;
         let data_len = u32::try_from(self.data_len)
-            .map_err(|_| SacdError::InvalidIso("WAV output exceeds the RIFF size limit"))?;
+            .map_err(|err| format!("WAV output exceeds the RIFF size limit: {err}"))?;
         write_wav_header(
             &mut self.writer,
             self.channels,

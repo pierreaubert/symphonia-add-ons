@@ -19,7 +19,6 @@ use symphonia_core::units::{Duration, Timestamp};
 pub(super) fn process_audio_sector(
     sector: &[u8; SACD_LSN_SIZE],
     area: &SacdArea,
-    track: &SacdTrack,
     pending: &mut FrameAccumulator,
     last_sector: bool,
 ) -> SacdResult<Vec<CompleteFrame>> {
@@ -31,8 +30,14 @@ pub(super) fn process_audio_sector(
     // here; truncated tables are caught by the cursor-bounds checks below.
 
     let mut cursor = 1usize;
-    let mut packet_infos = Vec::with_capacity(packet_info_count as usize);
-    for _ in 0..packet_info_count {
+    // Both counts are 3-bit fields, so stack arrays avoid allocating on
+    // every audio sector.
+    let mut packet_infos = [PacketInfo {
+        frame_start: false,
+        data_type: 0,
+        packet_length: 0,
+    }; 7];
+    for packet_info in packet_infos.iter_mut().take(packet_info_count as usize) {
         if cursor + 2 > sector.len() {
             return Err(SacdError::CorruptTrackTable(
                 "audio sector packet table is truncated",
@@ -41,21 +46,24 @@ pub(super) fn process_audio_sector(
         let b0 = sector[cursor];
         let b1 = sector[cursor + 1];
         cursor += 2;
-        let info = PacketInfo {
+        *packet_info = PacketInfo {
             frame_start: (b0 & 0x80) != 0,
             data_type: (b0 >> 3) & 0x07,
             packet_length: (((b0 & 0x07) as usize) << 8) | b1 as usize,
         };
-        if info.packet_length > MAX_PACKET_SIZE {
+        if packet_info.packet_length > MAX_PACKET_SIZE {
             return Err(SacdError::CorruptTrackTable(
                 "audio packet exceeds SACD packet limit",
             ));
         }
-        packet_infos.push(info);
     }
 
-    let mut frame_infos = Vec::with_capacity(frame_info_count as usize);
-    for _ in 0..frame_info_count {
+    let mut frame_infos = [FrameInfo {
+        timecode_frames: None,
+        sector_count: 0,
+        channel_count: 0,
+    }; 7];
+    for frame_info in frame_infos.iter_mut().take(frame_info_count as usize) {
         let info_len = if dst_encoded { 4 } else { 3 };
         if cursor + info_len > sector.len() {
             return Err(SacdError::CorruptTrackTable(
@@ -67,17 +75,17 @@ pub(super) fn process_audio_sector(
         let frames = sector[cursor + 2];
         let flags = if dst_encoded { sector[cursor + 3] } else { 0 };
         cursor += info_len;
-        frame_infos.push(FrameInfo {
+        *frame_info = FrameInfo {
             timecode_frames: time_to_frames(minutes, seconds, frames),
             sector_count: (flags >> 2) & 0x1f,
             channel_count: dst_channel_count(flags).unwrap_or(area.channel_count),
-        });
+        };
     }
 
     let mut completed = Vec::new();
     let mut frame_info_idx = 0usize;
 
-    for info in packet_infos {
+    for info in packet_infos.into_iter().take(packet_info_count as usize) {
         if cursor + info.packet_length > sector.len() {
             return Err(SacdError::CorruptTrackTable(
                 "audio packet data is truncated",
@@ -94,16 +102,12 @@ pub(super) fn process_audio_sector(
             if let Some(frame) = pending.take_if_complete(area) {
                 completed.push(frame);
             }
-            let frame_info = frame_infos
-                .get(frame_info_idx)
-                .copied()
-                .unwrap_or(FrameInfo {
-                    timecode_frames: Some(
-                        track.start_frames.saturating_add(completed.len() as u32),
-                    ),
-                    sector_count: 0,
-                    channel_count: area.channel_count,
-                });
+            if frame_info_idx >= frame_info_count as usize {
+                return Err(SacdError::CorruptTrackTable(
+                    "audio sector frame table is truncated",
+                ));
+            }
+            let frame_info = frame_infos[frame_info_idx];
             frame_info_idx += 1;
             pending.begin(
                 dst_encoded,

@@ -17,7 +17,7 @@ use std::io::{Read, Seek, SeekFrom};
 use crate::boxes::{BoxHeader, SliceReader, read_full_box, walk_children};
 use crate::descriptors::IamfTrackConfig;
 use crate::error::IamfMp4Error;
-use crate::sample_table::{GroupState, SampleRun, SampleTable, SbgpGrouping};
+use crate::sample_table::{GroupState, MAX_TABLE_SAMPLES, SampleRun, SampleTable, SbgpGrouping};
 
 /// `tfhd` flag: `base_data_offset` is present.
 const TFHD_BASE_OFFSET: u32 = 0x0000_0001;
@@ -234,6 +234,11 @@ fn parse_trun(
     }
     let mut sr = SliceReader::new(rest);
     let count = widen_count(sr.u32_be()?)?;
+    // With no per-sample fields set, each sample consumes zero payload
+    // bytes, so the run count needs the expanded-table budget as bound.
+    if count > MAX_TABLE_SAMPLES {
+        return Err(IamfMp4Error::BadSampleTable("trun sample count too large"));
+    }
     let mut start = *implicit;
     if flags & TRUN_DATA_OFFSET != 0 {
         let rel = sr.u32_be()?.cast_signed();
@@ -300,6 +305,7 @@ fn push_fragment_run(
     run: &FragmentRun,
     entry_idx: usize,
     want_roll: i16,
+    record_roll: bool,
 ) -> Result<(), IamfMp4Error> {
     for &delta in &run.durations {
         let extend = match table.stts.last() {
@@ -321,6 +327,11 @@ fn push_fragment_run(
         .sample_count
         .checked_add(added)
         .ok_or(IamfMp4Error::BadSampleTable("fragment count overflow"))?;
+    if table.sample_count > MAX_TABLE_SAMPLES as u64 {
+        return Err(IamfMp4Error::BadSampleTable(
+            "fragment sample count too large",
+        ));
+    }
     table.stts_count = table
         .stts_count
         .checked_add(added)
@@ -337,7 +348,7 @@ fn push_fragment_run(
         sizes: run.sizes.clone(),
         entry_idx,
     });
-    if !table.sample_roll.is_empty() {
+    if record_roll || !table.sample_roll.is_empty() {
         table
             .sample_roll
             .extend(std::iter::repeat_n(want_roll, run.sizes.len()));
@@ -432,26 +443,7 @@ fn append_traf<R: Read + Seek>(
     if tfhd.duration_is_empty {
         return Ok(());
     }
-    if parts.has_sdtp {
-        return Err(IamfMp4Error::Unsupported(
-            "sdtp sample dependencies in fragment",
-        ));
-    }
-    if parts.groups.has_seig {
-        return Err(IamfMp4Error::Unsupported(
-            "encrypted samples (seig sample groups) in fragment",
-        ));
-    }
-    if parts.has_aux_info {
-        return Err(IamfMp4Error::Unsupported(
-            "encrypted sample auxiliary info (saiz/saio) in fragment",
-        ));
-    }
-    if parts.groups.has_groups {
-        return Err(IamfMp4Error::Unsupported(
-            "non-roll sample groups (sgpd/sbgp) in fragment",
-        ));
-    }
+    check_traf_supported(parts.has_sdtp, parts.has_aux_info, &parts.groups)?;
     let config = configs
         .iter_mut()
         .find(|c| c.tkhd_id == tfhd.track_id)
@@ -470,9 +462,9 @@ fn append_traf<R: Read + Seek>(
     let entry_idx = usize::try_from(desc)
         .ok()
         .and_then(|d| d.checked_sub(1))
-        .filter(|&d| d < config.entries.len())
+        .and_then(|i| config.entry_map.get(i).copied().flatten())
         .ok_or(IamfMp4Error::BadSampleTable(
-            "fragment references unknown sample entry",
+            "fragment references unknown or ignored sample entry",
         ))?;
     let default_duration = tfhd
         .default_duration
@@ -495,6 +487,15 @@ fn append_traf<R: Read + Seek>(
         ));
     }
     let want_roll = config.entries[entry_idx].codec_config.audio_roll_distance;
+    // A traf carrying roll groups starts roll recording in the merged
+    // table (validate_traf_roll below checks the distances, so recording
+    // the expected value per sample is exact). Backfill earlier samples
+    // with their entries' expected distances, mirroring the fragment
+    // default, so `sample_roll` stays all-or-nothing.
+    let record_roll = parts.groups.sbgp.is_some();
+    if record_roll && config.sample_table.sample_roll.is_empty() {
+        backfill_sample_roll(config);
+    }
     let mut implicit = base;
     let mut traf_samples = 0u64;
     for trun_header in &parts.truns {
@@ -512,7 +513,13 @@ fn append_traf<R: Read + Seek>(
         traf_samples = traf_samples
             .checked_add(added)
             .ok_or(IamfMp4Error::BadSampleTable("fragment count overflow"))?;
-        push_fragment_run(&mut config.sample_table, &run, entry_idx, want_roll)?;
+        push_fragment_run(
+            &mut config.sample_table,
+            &run,
+            entry_idx,
+            want_roll,
+            record_roll,
+        )?;
     }
     validate_traf_roll(
         parts.groups.sbgp,
@@ -521,6 +528,55 @@ fn append_traf<R: Read + Seek>(
         want_roll,
     )?;
     Ok(())
+}
+
+/// Reject fragment features the IAMF profile does not carry:
+/// dependencies, encryption signals, and non-roll sample groups.
+fn check_traf_supported(
+    has_sdtp: bool,
+    has_aux_info: bool,
+    groups: &GroupState,
+) -> Result<(), IamfMp4Error> {
+    if has_sdtp {
+        return Err(IamfMp4Error::Unsupported(
+            "sdtp sample dependencies in fragment",
+        ));
+    }
+    if groups.has_seig {
+        return Err(IamfMp4Error::Unsupported(
+            "encrypted samples (seig sample groups) in fragment",
+        ));
+    }
+    if has_aux_info {
+        return Err(IamfMp4Error::Unsupported(
+            "encrypted sample auxiliary info (saiz/saio) in fragment",
+        ));
+    }
+    if groups.has_groups {
+        return Err(IamfMp4Error::Unsupported(
+            "non-roll sample groups (sgpd/sbgp) in fragment",
+        ));
+    }
+    Ok(())
+}
+
+/// Fill `sample_roll` for samples already in the table with each run's
+/// expected roll distance, when a fragment starts roll recording.
+fn backfill_sample_roll(config: &mut IamfTrackConfig) {
+    let backfill: Vec<i16> = config
+        .sample_table
+        .runs
+        .iter()
+        .flat_map(|run| {
+            std::iter::repeat_n(
+                config.entries[run.entry_idx]
+                    .codec_config
+                    .audio_roll_distance,
+                run.sizes.len(),
+            )
+        })
+        .collect();
+    config.sample_table.sample_roll = backfill;
 }
 
 /// Validate traf-level `roll` groups against the fragment's samples.
@@ -566,4 +622,33 @@ fn validate_traf_roll(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_trun;
+
+    /// A `trun` with no per-sample fields consumes zero bytes per sample;
+    /// its count must hit the expanded-table budget, not the allocator.
+    #[test]
+    fn trun_huge_defaulted_count_is_rejected() {
+        let mut payload = vec![0, 0, 0, 0]; // FullBox v0, no flags
+        payload.extend(16_777_217u32.to_be_bytes()); // sample_count
+        let mut implicit = 0u64;
+        assert!(
+            parse_trun(&payload, 0, &mut implicit, Some(960), Some(16)).is_err(),
+            "defaulted trun count past the table budget must be rejected"
+        );
+    }
+
+    #[test]
+    fn trun_small_defaulted_count_parses() {
+        let mut payload = vec![0, 0, 0, 0];
+        payload.extend(2u32.to_be_bytes());
+        let mut implicit = 100u64;
+        let run = parse_trun(&payload, 0, &mut implicit, Some(960), Some(16)).unwrap();
+        assert_eq!(run.sizes, [16, 16]);
+        assert_eq!(run.durations, [960, 960]);
+        assert_eq!(implicit, 132);
+    }
 }

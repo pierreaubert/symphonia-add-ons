@@ -11,8 +11,14 @@ use super::consts::HYBRID_BITRATE;
 use super::consts::HYBRID_FLAG;
 use super::consts::HYBRID_SHAPE;
 use super::consts::ID_CHANNEL_INFO;
+use super::consts::ID_DECORR_TERMS;
+use super::consts::ID_DECORR_WEIGHTS;
 use super::consts::ID_DSD_BLOCK;
+use super::consts::ID_ENTROPY_VARS;
+use super::consts::ID_MD5_CHECKSUM;
 use super::consts::ID_ODD_SIZE;
+use super::consts::ID_SAMPLE_RATE;
+use super::consts::ID_WV_BITSTREAM;
 use super::consts::INITIAL_BLOCK;
 use super::consts::INT32_DATA;
 use super::consts::JOINT_STEREO;
@@ -22,11 +28,12 @@ use super::consts::SHIFT_LSB;
 use super::consts::SRATE_LSB;
 use super::consts::fixup_samples;
 use super::decode::decode_dsd_into;
+use super::decode_block::DecodeBlock;
 use super::dsd_scratch::DsdScratch;
 use super::expand::expand_false_stereo;
 use super::expand::expand_matroska_packet;
 use super::make::make_codec_params;
-use super::misc::dsd_crc;
+use super::misc::{dsd_crc, undo_joint_stereo};
 use super::parse::parse_channel_info;
 use super::parse::parse_decorr_samples;
 use super::parse::parse_decorr_weights;
@@ -34,6 +41,7 @@ use super::parse::parse_dsd_info;
 use super::parse::parse_hybrid_profile;
 use super::parse::parse_shaping_info;
 use super::restore::restore_weight;
+use super::stream_info::StreamInfo;
 use super::types::DecodedWord;
 use super::types::DecorrPass;
 use super::types::FloatInfo;
@@ -367,7 +375,7 @@ fn wavpack_decoder_accepts_dsd_crc_match() {
         data.into_boxed_slice(),
     );
 
-    assert!(decoder.decode_ref(&packet.as_packet_ref()).is_ok());
+    decoder.decode_ref(&packet.as_packet_ref()).unwrap();
 }
 
 #[test]
@@ -446,24 +454,120 @@ fn wavpack_hybrid_correction_reconstructs_joint_stereo() {
 #[test]
 fn wavpack_decorr_weights_rejects_odd_length_stereo_data() {
     let mut passes = vec![DecorrPass::default(); 2];
-    assert!(parse_decorr_weights(&[1, 2, 3], 0, &mut passes).is_err());
+    parse_decorr_weights(&[1, 2, 3], 0, &mut passes).unwrap_err();
 }
 
 #[test]
 fn wavpack_decorr_weights_rejects_more_terms_than_passes() {
     let mut passes = vec![DecorrPass::default(); 1];
-    assert!(parse_decorr_weights(&[1, 2], MONO_FLAG, &mut passes).is_err());
+    parse_decorr_weights(&[1, 2], MONO_FLAG, &mut passes).unwrap_err();
 }
 
 #[test]
 fn wavpack_channel_info_rejects_empty_and_oversized() {
-    assert!(parse_channel_info(&[]).is_err());
-    assert!(parse_channel_info(&[0u8; 8]).is_err());
+    parse_channel_info(&[]).unwrap_err();
+    parse_channel_info(&[0u8; 8]).unwrap_err();
 }
 
 #[test]
 fn wavpack_matroska_expansion_rejects_empty_and_truncated() {
-    assert!(expand_matroska_packet(&[], 0x410).is_err());
-    assert!(expand_matroska_packet(&[0u8; 4], 0x410).is_err());
-    assert!(expand_matroska_packet(&[0u8; 8], 0x100).is_err());
+    expand_matroska_packet(&[], 0x410).unwrap_err();
+    expand_matroska_packet(&[0u8; 4], 0x410).unwrap_err();
+    expand_matroska_packet(&[0u8; 8], 0x100).unwrap_err();
+}
+
+/// Joint-stereo undo at the i32 extremes must wrap like the C
+/// reference, not panic in debug builds.
+#[test]
+fn wavpack_joint_stereo_wraps_at_extremes() {
+    let mut samples = vec![i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+    undo_joint_stereo(&mut samples);
+    assert_eq!(samples, [-1073741825, 1073741824, 1073741824, -1073741824]);
+}
+
+/// Metadata sub-block order is not fixed by the encoder: weights that
+/// arrive before terms must still apply to the parsed passes.
+#[test]
+fn wavpack_decorr_weights_may_precede_terms() {
+    fn sub_block(id: u8, data: &[u8]) -> Vec<u8> {
+        let mut out = vec![id | if data.len() & 1 == 1 { ID_ODD_SIZE } else { 0 }];
+        out.push(u8::try_from(data.len().div_ceil(2)).unwrap());
+        out.extend_from_slice(data);
+        if data.len() & 1 == 1 {
+            out.push(0);
+        }
+        out
+    }
+    // Mono, one term (term=1, delta=0 -> byte 6), weight byte 64 (516).
+    let terms = sub_block(ID_DECORR_TERMS, &[6]);
+    let weights = sub_block(ID_DECORR_WEIGHTS, &[64]);
+    let entropy = sub_block(ID_ENTROPY_VARS, &[0; 6]);
+    let bitstream = sub_block(ID_WV_BITSTREAM, &[0, 0]);
+    let flags = MONO_FLAG | INITIAL_BLOCK | FINAL_BLOCK | (9 << SRATE_LSB);
+
+    for body in [
+        [
+            terms.clone(),
+            weights.clone(),
+            entropy.clone(),
+            bitstream.clone(),
+        ]
+        .concat(),
+        [weights, terms, entropy, bitstream].concat(),
+    ] {
+        let data = make_test_block(flags, Some(1), 1, &body);
+        let block = DecodeBlock::parse(&data).expect("both orders must parse");
+        assert_eq!(block.decorr_passes()[0].term, 1);
+        assert_eq!(block.decorr_passes()[0].weight_a, 516);
+    }
+}
+
+fn metadata_sub_block(id: u8, data: &[u8]) -> Vec<u8> {
+    let mut out = vec![id | if data.len() & 1 == 1 { ID_ODD_SIZE } else { 0 }];
+    out.push(u8::try_from(data.len().div_ceil(2)).unwrap());
+    out.extend_from_slice(data);
+    if data.len() & 1 == 1 {
+        out.push(0);
+    }
+    out
+}
+
+#[test]
+fn wavpack_metadata_rejects_trailing_duplicate_and_unknown_mandatory_ids() {
+    let flags = MONO_FLAG | INITIAL_BLOCK | FINAL_BLOCK | (9 << SRATE_LSB);
+
+    let trailing = make_test_block(flags, Some(0), 0, &[0]);
+    DecodeBlock::parse(&trailing).unwrap_err();
+
+    let entropy = metadata_sub_block(ID_ENTROPY_VARS, &[0; 6]);
+    let duplicate_body = [entropy.clone(), entropy].concat();
+    let duplicate = make_test_block(flags, Some(0), 0, &duplicate_body);
+    DecodeBlock::parse(&duplicate).unwrap_err();
+
+    let unknown_mandatory = make_test_block(flags, Some(0), 0, &metadata_sub_block(0x0f, &[]));
+    DecodeBlock::parse(&unknown_mandatory).unwrap_err();
+
+    let unknown_optional = make_test_block(flags, Some(0), 0, &metadata_sub_block(0x3f, &[]));
+    DecodeBlock::parse(&unknown_optional).unwrap();
+}
+
+#[test]
+fn wavpack_stream_info_rejects_bad_sample_rate_and_md5_lengths() {
+    let flags = MONO_FLAG | INITIAL_BLOCK | FINAL_BLOCK | (9 << SRATE_LSB);
+
+    let bad_rate = parse_test_block(&make_test_block(
+        flags,
+        Some(0),
+        0,
+        &metadata_sub_block(ID_SAMPLE_RATE, &[1, 2]),
+    ));
+    StreamInfo::from_block(&bad_rate).unwrap_err();
+
+    let bad_md5 = parse_test_block(&make_test_block(
+        flags,
+        Some(0),
+        0,
+        &metadata_sub_block(ID_MD5_CHECKSUM, &[7; 15]),
+    ));
+    StreamInfo::from_block(&bad_md5).unwrap_err();
 }

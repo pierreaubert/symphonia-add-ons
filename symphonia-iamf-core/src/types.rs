@@ -44,8 +44,15 @@ pub struct CodecConfig {
     pub codec_id: CodecId,
     pub num_samples_per_frame: u32,
     pub audio_roll_distance: i16,
+    /// Sample rate of the decoded codec stream, in Hz.
     pub sample_rate: u32,
+    /// PCM bits per sample when the codec configuration defines one.
+    /// Zero means the codec has no fixed integer bit depth.
     pub bit_depth: u16,
+    /// Codec data retained for downstream decoders: the complete
+    /// `AudioSpecificConfig` for AAC, the 34-byte STREAMINFO block for
+    /// FLAC, all six configuration bytes for LPCM, and no bytes for Opus
+    /// after its fixed configuration fields have been parsed.
     pub decoder_config: Vec<u8>,
 }
 

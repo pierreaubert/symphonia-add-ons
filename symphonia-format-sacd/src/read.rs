@@ -8,7 +8,7 @@ use super::consts::SACD_LSN_SIZE;
 use super::consts::START_OF_MASTER_TOC;
 use super::consts::time_to_frames;
 use super::error::SacdError;
-use super::misc::detect_encoding;
+use super::misc::decode_sacd_text;
 use super::misc::find_chunk;
 use super::sacd_area::SacdArea;
 use super::sacd_error::check_version;
@@ -34,6 +34,9 @@ pub(super) fn read_master_toc<R: Read + Seek>(reader: &mut R) -> SacdResult<Mast
     check_version(major, minor)?;
 
     Ok(MasterToc {
+        // First Text_Channels locale: language (2 bytes at 136), then
+        // its declared character set.
+        text_character_set: data[138],
         area_1_toc_1_start: be_u32(&data, 64)?,
         area_1_toc_2_start: be_u32(&data, 68)?,
         area_2_toc_1_start: be_u32(&data, 72)?,
@@ -43,7 +46,10 @@ pub(super) fn read_master_toc<R: Read + Seek>(reader: &mut R) -> SacdResult<Mast
     })
 }
 
-pub(super) fn read_master_text<R: Read + Seek>(reader: &mut R) -> SacdResult<SacdMetadata> {
+pub(super) fn read_master_text<R: Read + Seek>(
+    reader: &mut R,
+    character_set: u8,
+) -> SacdResult<SacdMetadata> {
     let mut sector = [0u8; SACD_LSN_SIZE];
     read_sector(reader, START_OF_MASTER_TOC + 1, &mut sector)?;
     if &sector[0..8] != b"SACDText" {
@@ -51,10 +57,10 @@ pub(super) fn read_master_text<R: Read + Seek>(reader: &mut R) -> SacdResult<Sac
     }
 
     Ok(SacdMetadata {
-        album_title: read_text_at(&sector, be_u16(&sector, 16)? as usize),
-        album_artist: read_text_at(&sector, be_u16(&sector, 18)? as usize),
-        disc_title: read_text_at(&sector, be_u16(&sector, 32)? as usize),
-        disc_artist: read_text_at(&sector, be_u16(&sector, 34)? as usize),
+        album_title: read_text_at(&sector, be_u16(&sector, 16)? as usize, character_set)?,
+        album_artist: read_text_at(&sector, be_u16(&sector, 18)? as usize, character_set)?,
+        disc_title: read_text_at(&sector, be_u16(&sector, 32)? as usize, character_set)?,
+        disc_artist: read_text_at(&sector, be_u16(&sector, 34)? as usize, character_set)?,
     })
 }
 
@@ -86,6 +92,10 @@ pub(super) fn read_area_with_backup<R: Read + Seek>(
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "area table assembly is kept in on-disc field order for audit against the SACD layout"
+)]
 pub(super) fn read_area<R: Read + Seek>(
     reader: &mut R,
     index: usize,
@@ -117,6 +127,9 @@ pub(super) fn read_area<R: Read + Seek>(
     };
 
     let channel_count = data[32];
+    if !(1..=6).contains(&channel_count) {
+        return Err(SacdError::InvalidIso("invalid SACD channel count"));
+    }
     let config = data[33];
     let extra_settings = config & 0x07;
     let loudspeaker_config = config >> 3;
@@ -129,13 +142,37 @@ pub(super) fn read_area<R: Read + Seek>(
         return Err(SacdError::CorruptTrackTable("area contains no tracks"));
     }
 
-    let track_offsets = find_chunk(&data, b"SACDTRL1").ok_or(SacdError::CorruptTrackTable(
+    let track_offsets = find_chunk(&data, *b"SACDTRL1").ok_or(SacdError::CorruptTrackTable(
         "missing SACDTRL1 track LSN table",
     ))?;
-    let track_times = find_chunk(&data, b"SACDTRL2").ok_or(SacdError::CorruptTrackTable(
+    let track_times = find_chunk(&data, *b"SACDTRL2").ok_or(SacdError::CorruptTrackTable(
         "missing SACDTRL2 track time table",
     ))?;
-    let track_text = find_chunk(&data, b"SACDTTxt");
+    // First Area_Data locale: language (2 bytes at 88), then its
+    // declared character set.
+    let text_character_set = data[90];
+    let track_text = find_chunk(&data, *b"SACDTTxt");
+
+    // SACDTRL1 and SACDTRL2 both contain 255-entry second arrays. Validate
+    // the last accessed entries once instead of indexing tables blindly.
+    let track_offsets_end = track_offsets
+        .checked_add(8 + 255 * 4 + (track_count - 1) * 4 + 4)
+        .ok_or(SacdError::CorruptTrackTable(
+            "track LSN table offset overflows",
+        ))?;
+    if track_offsets_end > data.len() {
+        return Err(SacdError::CorruptTrackTable("track LSN table is truncated"));
+    }
+    let track_times_end = track_times
+        .checked_add(8 + 255 * 4 + (track_count - 1) * 4 + 3)
+        .ok_or(SacdError::CorruptTrackTable(
+            "track time table offset overflows",
+        ))?;
+    if track_times_end > data.len() {
+        return Err(SacdError::CorruptTrackTable(
+            "track time table is truncated",
+        ));
+    }
 
     let mut tracks = Vec::with_capacity(track_count);
     for track_idx in 0..track_count {
@@ -188,7 +225,9 @@ pub(super) fn read_area<R: Read + Seek>(
             start_frames,
             duration_frames,
             metadata: track_text
-                .and_then(|offset| read_track_text(&data, offset, track_idx).ok())
+                .and_then(|offset| {
+                    read_track_text(&data, offset, track_idx, text_character_set).ok()
+                })
                 .unwrap_or_default(),
         });
     }
@@ -211,6 +250,7 @@ pub(super) fn read_track_text(
     data: &[u8],
     chunk_offset: usize,
     track_idx: usize,
+    character_set: u8,
 ) -> SacdResult<SacdTrackMetadata> {
     let Some(pos_off) = chunk_offset
         .checked_add(8)
@@ -242,7 +282,7 @@ pub(super) fn read_track_text(
         }
         let text_type = data[cursor];
         cursor += 2;
-        let Some((text, next)) = read_c_string(data, cursor) else {
+        let Some((text, next)) = read_c_string(data, cursor, character_set)? else {
             break;
         };
         cursor = next;
@@ -257,31 +297,40 @@ pub(super) fn read_track_text(
     Ok(metadata)
 }
 
-pub(super) fn read_text_at(data: &[u8], offset: usize) -> Option<String> {
+pub(super) fn read_text_at(
+    data: &[u8],
+    offset: usize,
+    character_set: u8,
+) -> SacdResult<Option<String>> {
     if offset == 0 || offset >= data.len() {
-        return None;
+        return Ok(None);
     }
-    read_c_string(data, offset).map(|(text, _)| text)
+    Ok(read_c_string(data, offset, character_set)?.map(|(text, _)| text))
 }
 
-pub(super) fn read_c_string(data: &[u8], offset: usize) -> Option<(String, usize)> {
-    let end = data[offset..]
+pub(super) fn read_c_string(
+    data: &[u8],
+    offset: usize,
+    character_set: u8,
+) -> SacdResult<Option<(String, usize)>> {
+    let Some(bytes) = data.get(offset..) else {
+        return Ok(None);
+    };
+    let end = bytes
         .iter()
         .position(|byte| *byte == 0)
-        .map(|pos| offset + pos)
-        .unwrap_or(data.len());
+        .map_or(data.len(), |pos| offset + pos);
     if end <= offset {
-        return None;
+        return Ok(None);
     }
     let raw = &data[offset..end];
-    let encoding = detect_encoding(raw);
-    let (text, _, _) = encoding.decode(raw);
+    let text = decode_sacd_text(raw, character_set)?;
     let text = text.trim_matches(char::from(0)).trim().to_string();
-    if text.is_empty() {
+    Ok(if text.is_empty() {
         None
     } else {
         Some((text, end.saturating_add(1)))
-    }
+    })
 }
 
 pub(super) fn read_sector<R: Read + Seek>(

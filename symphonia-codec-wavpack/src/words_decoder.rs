@@ -15,7 +15,7 @@ use super::types::HybridProfile;
 use super::wav_pack_bit_reader::WavPackBitReader;
 use super::wp::wp_exp2s;
 use super::wp::wp_log2;
-use symphonia_core::errors::Result;
+use symphonia_core::errors::{Error, Result};
 
 #[derive(Clone, Debug)]
 pub(super) struct WordsDecoder {
@@ -54,7 +54,11 @@ impl WordsDecoder {
             _ => DIV2,
         };
 
-        self.entropy.median[chan][med] += ((self.entropy.median[chan][med] + div) / div) * 5;
+        // Wrapping arithmetic matches the C reference's unsigned medians
+        // at extreme entropy values.
+        let median = self.entropy.median[chan][med];
+        self.entropy.median[chan][med] =
+            median.wrapping_add((median.wrapping_add(div) / div).wrapping_mul(5));
     }
 
     pub(super) fn dec_med(&mut self, chan: usize, med: usize) {
@@ -64,7 +68,9 @@ impl WordsDecoder {
             _ => DIV2,
         };
 
-        self.entropy.median[chan][med] -= ((self.entropy.median[chan][med] + (div - 2)) / div) * 2;
+        let median = self.entropy.median[chan][med];
+        self.entropy.median[chan][med] =
+            median.wrapping_sub((median.wrapping_add(div - 2) / div).wrapping_mul(2));
     }
 
     pub(super) fn medians_are_low(&self) -> bool {
@@ -85,24 +91,10 @@ impl WordsDecoder {
             return Ok(self.zeros_acc != 0);
         }
 
-        let cbits = bs.read_limited_ones()?;
-
-        self.zeros_acc = if cbits < 2 {
-            cbits
-        } else {
-            let mut mask = 1;
-            let mut value = 0;
-
-            for _ in 1..cbits {
-                if bs.read_bit()? != 0 {
-                    value |= mask;
-                }
-
-                mask <<= 1;
-            }
-
-            value | mask
-        };
+        // The run length is a raw unary count plus payload expansion,
+        // exactly as in libwavpack's zero-run coding.
+        let cbits = bs.read_unary_ones()?;
+        self.zeros_acc = bs.read_unary_value(cbits)?;
 
         if self.zeros_acc != 0 {
             self.entropy.median = [[0; 3]; 2];
@@ -172,6 +164,10 @@ impl WordsDecoder {
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the entropy-word decoder is one state machine mirroring bitstream order"
+    )]
     pub(super) fn read_word(
         &mut self,
         bs: &mut WavPackBitReader<'_>,
@@ -262,22 +258,24 @@ impl WordsDecoder {
             let mut low = self.get_med(chan, 0);
             self.inc_med(chan, 0);
 
+            // Range accumulation wraps like the C reference's unsigned
+            // arithmetic; both ends are masked to 31 bits below.
             if ones_count == 1 {
-                let high = low + self.get_med(chan, 1) - 1;
+                let high = low.wrapping_add(self.get_med(chan, 1)).wrapping_sub(1);
                 self.dec_med(chan, 1);
                 (low, high)
             } else {
-                low += self.get_med(chan, 1);
+                low = low.wrapping_add(self.get_med(chan, 1));
                 self.inc_med(chan, 1);
                 ones_count -= 2;
 
                 if ones_count == 0 {
-                    let high = low + self.get_med(chan, 2) - 1;
+                    let high = low.wrapping_add(self.get_med(chan, 2)).wrapping_sub(1);
                     self.dec_med(chan, 2);
                     (low, high)
                 } else {
-                    low += ones_count * self.get_med(chan, 2);
-                    let high = low + self.get_med(chan, 2) - 1;
+                    low = low.wrapping_add(ones_count.wrapping_mul(self.get_med(chan, 2)));
+                    let high = low.wrapping_add(self.get_med(chan, 2)).wrapping_sub(1);
                     self.inc_med(chan, 2);
                     (low, high)
                 }
@@ -346,10 +344,16 @@ impl WordsDecoder {
         out: &mut Vec<DecodedWord>,
     ) -> Result<()> {
         let channels = if self.mono { 1 } else { 2 };
+        let total = samples
+            .checked_mul(channels)
+            .ok_or(Error::DecodeError("wavpack: block sample count overflow"))?;
         out.clear();
-        out.reserve(samples * channels);
+        // Cap the pre-allocation: `samples` comes from the block header
+        // and is not yet validated against the bitstream. The vec grows
+        // as words actually decode.
+        out.reserve(total.min(1 << 20));
 
-        for i in 0..samples * channels {
+        for i in 0..total {
             let chan = if self.mono { 0 } else { i & 1 };
             out.push(self.read_word(bs, correction_bits.as_deref_mut(), chan)?);
         }

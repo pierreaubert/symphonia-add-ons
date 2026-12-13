@@ -1,5 +1,5 @@
 use super::iamf_descriptors::IamfDescriptors;
-use super::misc::MAX_LEB128_CAPACITY;
+use super::misc::MAX_PARAMETER_SUBBLOCKS;
 use super::misc::bounded_capacity;
 use super::obu_type::ObuType;
 use super::read::read_bytes;
@@ -23,13 +23,46 @@ use crate::types::{
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
+/// MPEG-4 `samplingFrequencyIndex` values 0 through 12, in Hz. Indices
+/// 13 and 14 are reserved; 15 introduces an explicit rate and is not
+/// allowed for IAMF AAC decoder configurations.
+const AAC_SAMPLE_RATES: [u32; 13] = [
+    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
+    7_350,
+];
+
+/// Sample rates allowed in an IAMF LPCM `decoder_config`.
+const LPCM_SAMPLE_RATES: [u32; 5] = [96_000, 48_000, 44_100, 32_000, 16_000];
+
+/// Reject bytes that remain after parsing a complete structured payload.
+///
+/// OBU payload lengths are exact. Silently accepting a tail can hide a
+/// size-accounting error and make a later parser interpret the same bytes
+/// as a different structure.
+fn ensure_consumed(data: &[u8], pos: usize, context: &str) -> IamfResult<()> {
+    if pos == data.len() {
+        Ok(())
+    } else {
+        Err(IamfError::ParseError(format!(
+            "{context} has {} trailing byte(s)",
+            data.len().saturating_sub(pos)
+        )))
+    }
+}
+
 /// Parse an OBU header from a byte stream.
-/// Returns the header and total bytes consumed (header + payload = full OBU).
+/// Returns the header and the header size in bytes, so the full OBU spans
+/// `header_size + header.payload_size` bytes.
+///
+/// Per IAMF v1.0 section 3.2, `obu_size` counts every byte after the size
+/// field itself, including the trimming and extension header fields. The
+/// returned `payload_size` excludes those fields.
 ///
 /// # Errors
 /// Returns `IamfError::EndOfStream` for empty input, or an error if the
-/// OBU type is reserved, a length field is truncated, or the declared
-/// payload exceeds the available data.
+/// OBU type is reserved, a length field is truncated, the trimming or
+/// extension fields overrun `obu_size`, or the declared OBU exceeds the
+/// available data.
 pub fn parse_obu_header(data: &[u8]) -> IamfResult<(ObuHeader, usize)> {
     if data.is_empty() {
         return Err(IamfError::EndOfStream);
@@ -44,30 +77,38 @@ pub fn parse_obu_header(data: &[u8]) -> IamfResult<(ObuHeader, usize)> {
     let trimming_status = (first_byte >> 1) & 1 != 0;
     let extension_flag = first_byte & 1 != 0;
 
-    let payload_size = read_leb128_u32(data, &mut pos)? as usize;
+    let obu_size = read_leb128_u32(data, &mut pos)? as usize;
+    let body_end = pos
+        .checked_add(obu_size)
+        .ok_or_else(|| IamfError::ParseError("obu_size overflow".into()))?;
+    if body_end > data.len() {
+        return Err(IamfError::TruncatedObu {
+            expected: body_end,
+            available: data.len(),
+        });
+    }
+    // Trimming and extension fields live inside `obu_size`; bound their
+    // parsing to this OBU so they cannot borrow bytes from the next one.
+    let body = &data[..body_end];
 
     let mut trim_end = 0u32;
     let mut trim_start = 0u32;
 
     if trimming_status {
-        trim_end = read_leb128_u32(data, &mut pos)?;
-        trim_start = read_leb128_u32(data, &mut pos)?;
+        trim_end = read_leb128_u32(body, &mut pos)?;
+        trim_start = read_leb128_u32(body, &mut pos)?;
     }
 
     if extension_flag {
-        let ext_size = read_leb128_u32(data, &mut pos)? as usize;
-        pos += ext_size; // skip extension bytes
+        let ext_size = read_leb128_u32(body, &mut pos)? as usize;
+        pos = pos
+            .checked_add(ext_size)
+            .filter(|&end| end <= body_end)
+            .ok_or_else(|| IamfError::ParseError("extension header exceeds obu_size".into()))?;
     }
 
     let header_size = pos;
-    let total_size = header_size + payload_size;
-
-    if total_size > data.len() {
-        return Err(IamfError::TruncatedObu {
-            expected: total_size,
-            available: data.len(),
-        });
-    }
+    let payload_size = body_end - header_size;
 
     Ok((
         ObuHeader {
@@ -96,6 +137,7 @@ pub fn parse_sequence_header(data: &[u8]) -> IamfResult<(u8, u8)> {
     }
     let primary_profile = read_u8(data, &mut pos)?;
     let additional_profile = read_u8(data, &mut pos)?;
+    ensure_consumed(data, pos, "sequence header")?;
     Ok((primary_profile, additional_profile))
 }
 
@@ -120,73 +162,16 @@ pub fn parse_codec_config(data: &[u8]) -> IamfResult<CodecConfig> {
     let num_samples_per_frame = read_leb128_u32(data, &mut pos)?;
     let audio_roll_distance = read_i16_be(data, &mut pos)?;
 
-    // Parse decoder_config based on codec type. The raw decoder_config
-    // bytes (AudioSpecificConfig for AAC, STREAMINFO for FLAC) are
-    // retained for the substream decoders — not consumed.
+    // Parse the codec-specific decoder configuration. FLAC retains only
+    // its STREAMINFO block for the substream decoder. AAC retains its
+    // complete AudioSpecificConfig, and LPCM retains all six bytes so
+    // downstream code can recover the byte-order flag.
+    let decoder_config_start = pos;
     let (sample_rate, bit_depth, decoder_config) = match codec_id {
-        CodecId::Opus => {
-            // Opus decoder config: version(1), output_channel_count(1), pre_skip(2),
-            // input_sample_rate(4), output_gain(2), mapping_family(1)
-            let _version = read_u8(data, &mut pos)?;
-            let _ch_count = read_u8(data, &mut pos)?;
-            let _pre_skip = read_u16_be(data, &mut pos)?;
-            let sr = read_u32_be(data, &mut pos)?;
-            let _output_gain = read_i16_be(data, &mut pos)?;
-            let _mapping_family = read_u8(data, &mut pos)?;
-            (sr, 32, data[pos..].to_vec()) // Opus always outputs float32
-        }
-        CodecId::Flac => {
-            // FLAC: one or more metadata blocks, each with a 4-byte header
-            // (last-flag + 7-bit type + 24-bit length). The STREAMINFO
-            // block (type 0) carries sample rate/bit depth and is what the
-            // substream decoder needs (header stripped).
-            let raw = &data[pos..];
-            let mut streaminfo: &[u8] = &[];
-            let mut cursor = 0usize;
-            for _ in 0..128 {
-                if cursor + 4 > raw.len() {
-                    break;
-                }
-                let last = raw[cursor] & 0x80 != 0;
-                let block_type = raw[cursor] & 0x7F;
-                let len = ((u32::from(raw[cursor + 1]) << 16)
-                    | (u32::from(raw[cursor + 2]) << 8)
-                    | u32::from(raw[cursor + 3])) as usize;
-                cursor += 4;
-                if cursor + len > raw.len() {
-                    break;
-                }
-                if block_type == 0 && len >= 34 && streaminfo.is_empty() {
-                    streaminfo = &raw[cursor..cursor + 34];
-                }
-                cursor += len;
-                if last {
-                    break;
-                }
-            }
-            if streaminfo.len() >= 18 {
-                let sr = (u32::from(streaminfo[10]) << 12)
-                    | (u32::from(streaminfo[11]) << 4)
-                    | (u32::from(streaminfo[12]) >> 4);
-                let bps =
-                    (u16::from(streaminfo[12] & 0x01) << 4) | (u16::from(streaminfo[13]) >> 4);
-                (sr, bps + 1, streaminfo.to_vec())
-            } else {
-                (48000, 24, raw.to_vec()) // fallback; decoder reports it
-            }
-        }
-        CodecId::AacLc => {
-            // AAC-LC: the remainder is the AudioSpecificConfig, which
-            // carries sample rate and channel count for the decoder.
-            (48000, 16, data[pos..].to_vec())
-        }
-        CodecId::Lpcm => {
-            // LPCM config: sample_format_flags(1), sample_size(1), sample_rate(4)
-            let _format_flags = read_u8(data, &mut pos)?;
-            let sample_size = read_u8(data, &mut pos)?;
-            let sr = read_u32_be(data, &mut pos)?;
-            (sr, u16::from(sample_size), data[pos..].to_vec())
-        }
+        CodecId::Opus => parse_opus_decoder_config(data, &mut pos)?,
+        CodecId::Flac => parse_flac_decoder_config(&data[pos..])?,
+        CodecId::AacLc => parse_aac_decoder_config(&data[pos..])?,
+        CodecId::Lpcm => parse_lpcm_decoder_config(data, &mut pos, decoder_config_start)?,
     };
 
     Ok(CodecConfig {
@@ -198,6 +183,155 @@ pub fn parse_codec_config(data: &[u8]) -> IamfResult<CodecConfig> {
         bit_depth,
         decoder_config,
     })
+}
+
+fn parse_opus_decoder_config(data: &[u8], pos: &mut usize) -> IamfResult<(u32, u16, Vec<u8>)> {
+    // Fixed OpusHead suffix: version(1), output_channel_count(1),
+    // pre_skip(2), input_sample_rate(4), output_gain(2), and
+    // mapping_family(1). IAMF requires mapping family 0, which has no
+    // channel-mapping table after these fields.
+    let _version = read_u8(data, pos)?;
+    let _ch_count = read_u8(data, pos)?;
+    let _pre_skip = read_u16_be(data, pos)?;
+    let _input_sample_rate = read_u32_be(data, pos)?;
+    let _output_gain = read_i16_be(data, pos)?;
+    let mapping_family = read_u8(data, pos)?;
+    if mapping_family != 0 {
+        return Err(IamfError::ParseError(format!(
+            "unsupported Opus mapping family {mapping_family}"
+        )));
+    }
+    ensure_consumed(data, *pos, "Opus decoder config")?;
+    // Opus decoders output at 48 kHz; the OpusHead rate describes the
+    // original input, not the decoded IAMF stream. Opus also has no
+    // codec-defined integer bit depth (0 = unknown).
+    Ok((48_000, 0, Vec::new()))
+}
+
+fn parse_aac_decoder_config(asc: &[u8]) -> IamfResult<(u32, u16, Vec<u8>)> {
+    let mut reader = BitReader::new(asc);
+    let audio_object_type = reader.read_bits(5)?;
+    if audio_object_type == 31 {
+        let _audio_object_type_extension = reader.read_bits(6)?;
+    }
+    let sampling_frequency_index = reader.read_bits(4)? as usize;
+    let sample_rate = AAC_SAMPLE_RATES
+        .get(sampling_frequency_index)
+        .copied()
+        .ok_or_else(|| {
+            IamfError::ParseError(format!(
+                "invalid AAC sampling frequency index {sampling_frequency_index}"
+            ))
+        })?;
+    // Confirm the generic AudioSpecificConfig prefix is complete.
+    let _channel_configuration = reader.read_bits(4)?;
+    // AAC has no codec-defined integer bit depth (0 = unknown).
+    Ok((sample_rate, 0, asc.to_vec()))
+}
+
+fn parse_lpcm_decoder_config(
+    data: &[u8],
+    pos: &mut usize,
+    decoder_config_start: usize,
+) -> IamfResult<(u32, u16, Vec<u8>)> {
+    // sample_format_flags(1), sample_size(1), sample_rate(4). Only the
+    // low flag bit is defined: 0 = big-endian, 1 = little-endian.
+    let format_flags = read_u8(data, pos)?;
+    if format_flags > 1 {
+        return Err(IamfError::ParseError(format!(
+            "invalid LPCM sample format flags {format_flags:#04x}"
+        )));
+    }
+    let sample_size = read_u8(data, pos)?;
+    if !matches!(sample_size, 16 | 24 | 32) {
+        return Err(IamfError::ParseError(format!(
+            "invalid LPCM sample size {sample_size}"
+        )));
+    }
+    let sample_rate = read_u32_be(data, pos)?;
+    if !LPCM_SAMPLE_RATES.contains(&sample_rate) {
+        return Err(IamfError::ParseError(format!(
+            "invalid LPCM sample rate {sample_rate}"
+        )));
+    }
+    ensure_consumed(data, *pos, "LPCM decoder config")?;
+    Ok((
+        sample_rate,
+        u16::from(sample_size),
+        data[decoder_config_start..*pos].to_vec(),
+    ))
+}
+
+fn parse_flac_decoder_config(raw: &[u8]) -> IamfResult<(u32, u16, Vec<u8>)> {
+    // Metadata blocks each have a 4-byte header: last-block flag, 7-bit
+    // type, and 24-bit length. STREAMINFO must be the first block and is
+    // exactly 34 bytes.
+    let mut streaminfo: Option<&[u8]> = None;
+    let mut cursor = 0usize;
+    let mut first_block = true;
+    loop {
+        let header = raw
+            .get(cursor..cursor + 4)
+            .ok_or_else(|| IamfError::ParseError("truncated FLAC metadata block header".into()))?;
+        let last = header[0] & 0x80 != 0;
+        let block_type = header[0] & 0x7F;
+        let len = ((u32::from(header[1]) << 16)
+            | (u32::from(header[2]) << 8)
+            | u32::from(header[3])) as usize;
+        let payload_start = cursor + 4;
+        let payload_end = payload_start
+            .checked_add(len)
+            .ok_or_else(|| IamfError::ParseError("FLAC metadata block length overflow".into()))?;
+        if payload_end > raw.len() {
+            return Err(IamfError::ParseError(
+                "truncated FLAC metadata block".into(),
+            ));
+        }
+        if first_block && block_type != 0 {
+            return Err(IamfError::ParseError(
+                "FLAC decoder config must start with STREAMINFO".into(),
+            ));
+        }
+        if block_type == 0 {
+            if len != 34 {
+                return Err(IamfError::ParseError(format!(
+                    "FLAC STREAMINFO length {len} != 34"
+                )));
+            }
+            if streaminfo
+                .replace(&raw[payload_start..payload_end])
+                .is_some()
+            {
+                return Err(IamfError::ParseError(
+                    "duplicate FLAC STREAMINFO block".into(),
+                ));
+            }
+        }
+        first_block = false;
+        cursor = payload_end;
+        if last {
+            break;
+        }
+    }
+    ensure_consumed(raw, cursor, "FLAC decoder config")?;
+    let streaminfo = streaminfo
+        .ok_or_else(|| IamfError::ParseError("FLAC decoder config has no STREAMINFO".into()))?;
+    let sample_rate = (u32::from(streaminfo[10]) << 12)
+        | (u32::from(streaminfo[11]) << 4)
+        | (u32::from(streaminfo[12]) >> 4);
+    if sample_rate == 0 {
+        return Err(IamfError::ParseError(
+            "FLAC STREAMINFO sample rate is zero".into(),
+        ));
+    }
+    let bps_minus_one = (u16::from(streaminfo[12] & 0x01) << 4) | (u16::from(streaminfo[13]) >> 4);
+    let bit_depth = bps_minus_one + 1;
+    if !(4..=32).contains(&bit_depth) {
+        return Err(IamfError::ParseError(format!(
+            "invalid FLAC bit depth {bit_depth}"
+        )));
+    }
+    Ok((sample_rate, bit_depth, streaminfo.to_vec()))
 }
 
 /// Parse `audio_element` OBU payload.
@@ -306,6 +440,7 @@ pub fn parse_audio_element(data: &[u8]) -> IamfResult<AudioElement> {
             ElementConfig::Scene(config)
         }
     };
+    ensure_consumed(data, pos, "audio element")?;
 
     Ok(AudioElement {
         audio_element_id,
@@ -450,6 +585,26 @@ fn parse_ambisonics_config(data: &[u8], pos: &mut usize) -> IamfResult<Ambisonic
     })
 }
 
+/// Read the language tags, then the per-language labels, of a mix
+/// presentation annotation block.
+fn parse_mix_annotations(
+    data: &[u8],
+    pos: &mut usize,
+    count_label: u32,
+) -> IamfResult<Vec<MixAnnotation>> {
+    let cap = bounded_capacity(count_label, data.len().saturating_sub(*pos))?;
+    let mut languages = Vec::with_capacity(cap);
+    for _ in 0..count_label {
+        languages.push(read_string(data, pos));
+    }
+    let mut annotations = Vec::with_capacity(cap);
+    for language in languages {
+        let label = read_string(data, pos);
+        annotations.push(MixAnnotation { language, label });
+    }
+    Ok(annotations)
+}
+
 /// Parse `mix_presentation` OBU payload.
 ///
 /// # Errors
@@ -460,23 +615,7 @@ pub fn parse_mix_presentation(data: &[u8]) -> IamfResult<MixPresentation> {
     let mix_presentation_id = read_leb128_u32(data, &mut pos)?;
 
     let count_label = read_leb128_u32(data, &mut pos)?;
-    let cap = bounded_capacity(count_label, data.len().saturating_sub(pos))?;
-    let mut annotations = Vec::with_capacity(cap);
-
-    // Read language tags first
-    let mut languages = Vec::with_capacity(cap);
-    for _ in 0..count_label {
-        languages.push(read_string(data, &mut pos));
-    }
-
-    // Read labels for each language
-    for lang in &languages {
-        let label = read_string(data, &mut pos);
-        annotations.push(MixAnnotation {
-            language: lang.clone(),
-            label,
-        });
-    }
+    let annotations = parse_mix_annotations(data, &mut pos, count_label)?;
 
     let num_sub_mixes = read_leb128_u32(data, &mut pos)?;
     let cap = bounded_capacity(num_sub_mixes, data.len().saturating_sub(pos))?;
@@ -581,6 +720,7 @@ pub fn parse_mix_presentation(data: &[u8]) -> IamfResult<MixPresentation> {
             loudness,
         });
     }
+    ensure_consumed(data, pos, "mix presentation")?;
 
     Ok(MixPresentation {
         mix_presentation_id,
@@ -680,25 +820,18 @@ fn parse_loudness_info(data: &[u8], pos: &mut usize) -> IamfResult<LoudnessInfo>
     })
 }
 
-/// Parse `parameter_block` OBU payload, dispatching on the parameter's kind.
+/// Parse a `parameter_block` OBU payload using full descriptor specs.
 ///
-/// `kind_lookup` maps `parameter_id -> ParameterDataKind` and is built from
-/// the descriptor section (`audio_element` OBUs declare each parameter's
-/// `parameter_definition_type`). Parameter ids that aren't in the lookup
-/// fall back to `MixGain` (mix-presentation parameters live outside the
-/// `audio_element` kind map and are always `MixGain` in v1.1.0).
+/// `specs` maps `parameter_id` to its descriptor definition, including
+/// `param_definition_mode == 0` timing inherited from descriptors.
+/// Parameter ids that aren't in the map fall back to `MixGain`
+/// (mix-presentation parameters live outside the `audio_element` kind
+/// map and are always `MixGain` in v1.1.0).
 ///
 /// On a typed match the payload is parsed with the spec-correct shape:
 /// `DemixingInfo` → `dmixp_mode (3 bits) + reserved (5)`, `ReconGain` → per-layer
 /// `recon_gain_flags` bitmask plus one u8 gain per set bit, sized by the
 /// owning audio element's layer flags (`recon_layouts`).
-///
-/// # Errors
-/// Returns an error if the payload is truncated, a `ReconGain` parameter
-/// has no descriptor layout, its flags exceed the 12 defined channel bits,
-/// or a subblock count is implausible.
-/// Parse a Parameter Block OBU using full descriptor specs (including
-/// `param_definition_mode == 0` timing inherited from descriptors).
 ///
 /// # Errors
 /// Returns an error if the payload is truncated, a `ReconGain` parameter
@@ -714,9 +847,7 @@ pub fn parse_parameter_block_with_specs<S1: BuildHasher, S2: BuildHasher>(
 
     let spec = specs.get(&parameter_id);
     let mode_zero = spec.is_some_and(|s| !s.param_definition_mode);
-    let kind = spec
-        .map(|s| s.parameter_kind)
-        .unwrap_or(ParameterDataKind::MixGain);
+    let kind = spec.map_or(ParameterDataKind::MixGain, |s| s.parameter_kind);
 
     let (duration, constant_subblock_duration, num_subblocks, preset_durations): (
         u32,
@@ -735,11 +866,7 @@ pub fn parse_parameter_block_with_specs<S1: BuildHasher, S2: BuildHasher>(
             s.duration,
             s.constant_subblock_duration,
             num_sb,
-            if s.constant_subblock_duration == 0 {
-                Some(s.subblock_durations.as_slice())
-            } else {
-                None
-            },
+            (s.constant_subblock_duration == 0).then_some(s.subblock_durations.as_slice()),
         )
     } else {
         let duration = read_leb128_u32(data, &mut pos)?;
@@ -754,22 +881,23 @@ pub fn parse_parameter_block_with_specs<S1: BuildHasher, S2: BuildHasher>(
         (duration, constant_subblock_duration, num_subblocks, None)
     };
 
-    // Bound the number of subblocks to prevent unbounded allocation/iteration.
-    // Every subblock consumes at least one byte except a ReconGain subblock
-    // whose layers all have recon_gain_is_present == false; those keep the
-    // absolute ceiling instead of the remaining-bytes cap.
+    // Bound the number of subblocks to prevent unbounded allocation and
+    // iteration. Subblock durations sum to `duration` and each spans at
+    // least one tick, so a count above `duration` is impossible; the
+    // absolute ceiling additionally stops zero-byte ReconGain subblocks
+    // (all layers absent), which the remaining-bytes cap cannot bound.
+    if num_subblocks > MAX_PARAMETER_SUBBLOCKS || num_subblocks > duration.max(1) {
+        return Err(IamfError::ParseError(format!(
+            "Refusing num_subblocks {num_subblocks} for duration {duration} \
+             (max {MAX_PARAMETER_SUBBLOCKS})"
+        )));
+    }
     let recon_all_absent = kind == ParameterDataKind::ReconGain
         && recon_layouts
             .get(&parameter_id)
             .is_none_or(|layout| layout.layers_present.iter().all(|present| !present));
     let cap_n = if recon_all_absent {
-        let n = num_subblocks as usize;
-        if n > MAX_LEB128_CAPACITY {
-            return Err(IamfError::ParseError(format!(
-                "Refusing num_subblocks {n} > MAX_LEB128_CAPACITY"
-            )));
-        }
-        n
+        num_subblocks as usize
     } else {
         bounded_capacity(num_subblocks, data.len().saturating_sub(pos))?
     };
@@ -782,10 +910,9 @@ pub fn parse_parameter_block_with_specs<S1: BuildHasher, S2: BuildHasher>(
         } else if !mode_zero && i + 1 < num_subblocks {
             read_leb128_u32(data, &mut pos)?
         } else {
-            let used: u32 = subblocks
-                .iter()
-                .map(|sb: &ParameterSubblock| sb.subblock_duration)
-                .sum();
+            let used = subblocks.iter().fold(0u32, |used, sb: &ParameterSubblock| {
+                used.saturating_add(sb.subblock_duration)
+            });
             duration.saturating_sub(used)
         };
 
@@ -808,6 +935,7 @@ pub fn parse_parameter_block_with_specs<S1: BuildHasher, S2: BuildHasher>(
             param_data,
         });
     }
+    ensure_consumed(data, pos, "parameter block")?;
 
     Ok(ParameterBlock {
         parameter_id,
@@ -817,6 +945,16 @@ pub fn parse_parameter_block_with_specs<S1: BuildHasher, S2: BuildHasher>(
     })
 }
 
+/// Parse a `parameter_block` OBU payload using a kind-only lookup.
+///
+/// Each known parameter is treated as `param_definition_mode == 1`, so
+/// block timing is read from the payload; use
+/// [`parse_parameter_block_with_specs`] when descriptor timing matters.
+///
+/// # Errors
+/// Returns an error if the payload is truncated, a `ReconGain` parameter
+/// has no descriptor layout, its flags exceed the 12 defined channel bits,
+/// or a subblock count is implausible.
 pub fn parse_parameter_block_with_kind<S: BuildHasher>(
     data: &[u8],
     kind_lookup: &HashMap<u32, ParameterDataKind, S>,
@@ -1063,11 +1201,11 @@ pub fn parse_temporal_unit_with_specs<S1: BuildHasher, S2: BuildHasher>(
 
         match header.obu_type {
             ObuType::ParameterBlock => {
-                if let Ok(pb) =
-                    parse_parameter_block_with_specs(payload, parameter_specs, recon_layouts)
-                {
-                    parameter_blocks.push(pb);
-                }
+                parameter_blocks.push(parse_parameter_block_with_specs(
+                    payload,
+                    parameter_specs,
+                    recon_layouts,
+                )?);
             }
             ObuType::AudioFrame => {
                 let mut frame_pos = 0;
@@ -1108,6 +1246,14 @@ pub fn parse_temporal_unit_with_specs<S1: BuildHasher, S2: BuildHasher>(
     ))
 }
 
+/// Parse a single temporal unit using kind-only parameter hints.
+///
+/// Each known parameter is treated as `param_definition_mode == 1`; use
+/// [`parse_temporal_unit_with_specs`] when descriptor timing matters.
+///
+/// # Errors
+/// Returns `IamfError::EndOfStream` if no audio frames remain, or an
+/// error if an OBU header or a parameter block is malformed.
 pub fn parse_temporal_unit_with_kinds<S: BuildHasher>(
     data: &[u8],
     parameter_kinds: &HashMap<u32, ParameterDataKind, S>,

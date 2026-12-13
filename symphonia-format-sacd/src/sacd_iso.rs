@@ -13,6 +13,12 @@ pub struct SacdIso {
 }
 
 impl SacdIso {
+    /// Open an SACD ISO file and parse its disc tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be opened or its SACD tables
+    /// are malformed.
     pub fn open<P: AsRef<Path>>(path: P) -> SacdResult<Self> {
         let path = path.as_ref().to_path_buf();
         let mut file = File::open(&path)?;
@@ -20,20 +26,28 @@ impl SacdIso {
         Ok(Self { path, disc })
     }
 
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    #[must_use]
     pub fn disc(&self) -> &SacdDisc {
         &self.disc
     }
 
+    /// Open a packet reader for one area track.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the ISO cannot be reopened or the area/track
+    /// index is out of range.
     pub fn packet_reader(
         &self,
         area_index: usize,
         track_index: usize,
     ) -> SacdResult<SacdPacketReader<File>> {
         let file = File::open(&self.path)?;
-        SacdPacketReader::new(file, self.disc.clone(), area_index, track_index)
+        SacdPacketReader::new(file, &self.disc, area_index, track_index)
     }
 }

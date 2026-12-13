@@ -51,7 +51,8 @@ mod tests {
     fn parse_obu_header_with_trimming() {
         // OBU type=5 (AudioFrame), trimming_status=1, extension_flag=0
         // Type byte: 5 << 3 | 0b010 = 0x2A
-        let data = [0x2A, 4, 2, 1, 0xAA, 0xBB, 0xCC, 0xDD];
+        // obu_size=6 covers the two trim bytes plus the 4-byte payload.
+        let data = [0x2A, 6, 2, 1, 0xAA, 0xBB, 0xCC, 0xDD];
         let (header, header_size) = parse_obu_header(&data).unwrap();
         assert_eq!(header.obu_type, super::parser::ObuType::AudioFrame);
         assert!(header.trimming_status);
@@ -65,9 +66,9 @@ mod tests {
     fn parse_obu_header_with_extension() {
         // OBU type=31 (SequenceHeader), extension_flag=1
         // Type byte: 31 << 3 | 0b001 = 0xF9
-        // payload_size=6, extension_size=2, ext bytes, payload
+        // obu_size=9 covers extension_size + ext bytes + 6-byte payload.
         let data = [
-            0xF9, 6, // header prefix
+            0xF9, 9, // header prefix
             2, 0xAB, 0xCD, // extension
             b'i', b'a', b'm', b'f', 0, 0, // payload
         ];

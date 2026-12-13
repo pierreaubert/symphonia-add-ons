@@ -8,6 +8,7 @@ pub struct ObuHeader {
     pub redundant_copy: bool,
     pub trimming_status: bool,
     pub extension_flag: bool,
+    /// Payload length in bytes, excluding trimming and extension fields.
     pub payload_size: usize,
     pub trim_start: u32,
     pub trim_end: u32,

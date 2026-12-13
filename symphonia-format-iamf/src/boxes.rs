@@ -80,12 +80,18 @@ impl BoxHeader {
                 ));
             }
         }
+        let payload_offset = start
+            .checked_add(header_len)
+            .ok_or(IamfMp4Error::MalformedBox(box_name(typ), "size overflow"))?;
+        let end_offset = start
+            .checked_add(size)
+            .ok_or(IamfMp4Error::MalformedBox(box_name(typ), "size overflow"))?;
         Ok(Some(Self {
             typ,
             start,
-            payload_offset: start + header_len,
+            payload_offset,
             payload_len: size - header_len,
-            end_offset: Some(start + size),
+            end_offset: Some(end_offset),
         }))
     }
 
@@ -158,6 +164,12 @@ pub fn walk_children<R: Read + Seek>(
             return Err(IamfMp4Error::MalformedBox(
                 box_name(header.typ),
                 "child starts past container end",
+            ));
+        }
+        if header.end_offset.is_some_and(|end| end > container_end) {
+            return Err(IamfMp4Error::MalformedBox(
+                box_name(header.typ),
+                "child extends past container end",
             ));
         }
         let keep_going = visit(r, &header, depth)?;
@@ -267,5 +279,46 @@ impl<'a> SliceReader<'a> {
     pub fn skip(&mut self, n: usize) -> Result<(), IamfMp4Error> {
         self.take(n, "truncated skip")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::{BoxHeader, walk_children};
+
+    /// A largesize near `u64::MAX` after a preceding box must be a clean
+    /// error: unchecked `start + size` overflows (debug panic, release
+    /// wrap) before any payload limit is consulted.
+    #[test]
+    fn largesize_overflowing_end_is_rejected() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&8u32.to_be_bytes()); // empty free box
+        bytes.extend_from_slice(b"free");
+        bytes.extend_from_slice(&1u32.to_be_bytes()); // largesize marker
+        bytes.extend_from_slice(b"moov");
+        bytes.extend_from_slice(&u64::MAX.to_be_bytes());
+        let mut cursor = Cursor::new(bytes);
+        let first = BoxHeader::read(&mut cursor).unwrap().expect("free box");
+        first.skip(&mut cursor).unwrap();
+        assert!(
+            BoxHeader::read(&mut cursor).is_err(),
+            "overflowing largesize must be rejected, not wrapped"
+        );
+    }
+
+    /// A child whose declared end runs past its container must be
+    /// rejected before the visitor runs; otherwise it swallows following
+    /// sibling boxes.
+    #[test]
+    fn child_past_container_end_is_rejected() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&100u32.to_be_bytes());
+        bytes.extend_from_slice(b"free");
+        bytes.extend_from_slice(&[0u8; 8]);
+        let mut cursor = Cursor::new(bytes);
+        let result = walk_children(&mut cursor, 16, 0, |_, _, _| Ok(true));
+        assert!(result.is_err(), "child past container end must be rejected");
     }
 }

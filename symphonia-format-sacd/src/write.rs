@@ -10,6 +10,12 @@ use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use std::io::{self, Read, Seek, Write};
 use symphonia_codec_dst::DstDsdDecoder;
 
+/// Write every packet from `packets` as one DSF stream.
+///
+/// # Errors
+///
+/// Returns an error if packets cannot be read or decoded, or if the DSF
+/// header/audio cannot be written.
 pub fn write_track_as_dsf<W: Write, R: Read + Seek>(
     mut writer: W,
     mut packets: SacdPacketReader<R>,
@@ -40,15 +46,15 @@ pub fn write_track_as_dsf<W: Write, R: Read + Seek>(
                     let decoder = decoder
                         .as_mut()
                         .map_err(|err| SacdError::DstDecode(err.clone()))?;
-                    let mut decoded = vec![0u8; decoded_frame_bytes];
-                    let written = decode_dst_packet(decoder, encoded, &mut decoded)?;
+                    let mut dsd_frame = vec![0u8; decoded_frame_bytes];
+                    let written = decode_dst_packet(decoder, encoded, &mut dsd_frame)?;
                     if written % usize::from(channel_count) != 0 {
                         return Err(SacdError::DstDecode(
                             "decoded frame is not channel aligned".to_string(),
                         ));
                     }
-                    decoded.truncate(written);
-                    Ok(decoded)
+                    dsd_frame.truncate(written);
+                    Ok(dsd_frame)
                 },
             )
             .collect();

@@ -1,12 +1,14 @@
 use super::misc::bounded_capacity;
 use super::obu_type::ObuType;
 use super::parse::parse_audio_element;
+use super::parse::parse_codec_config;
 use super::parse::parse_mix_presentation;
 use super::parse::parse_obu_header;
 use super::parse::parse_parameter_block;
 use super::parse::parse_parameter_block_with_kind;
 use super::parse::parse_parameter_block_with_specs;
 use super::parse::parse_sequence_header;
+use super::parse::parse_temporal_unit;
 use super::read::read_leb128;
 use crate::error::IamfError;
 use crate::types::*;
@@ -52,6 +54,54 @@ fn test_parse_sequence_header() {
     let (primary, additional) = parse_sequence_header(&data).unwrap();
     assert_eq!(primary, 0);
     assert_eq!(additional, 0);
+}
+
+#[test]
+fn structured_obu_payloads_reject_trailing_bytes() {
+    parse_sequence_header(&[b'i', b'a', b'm', b'f', 0, 0, 0]).unwrap_err();
+
+    let mut parameter_block = build_param_block_payload(3);
+    parameter_block.push(0);
+    parse_parameter_block(&parameter_block).unwrap_err();
+
+    let mut audio_element = vec![
+        0,    // audio_element_id
+        0,    // channel element type
+        0,    // codec_config_id
+        1,    // num_substreams
+        0,    // substream_id
+        0,    // num_parameters
+        0x20, // one scalable layer
+        0x10, 0x01, 0x00, // stereo layer, one substream, none coupled
+    ];
+    parse_audio_element(&audio_element).unwrap();
+    audio_element.push(0);
+    parse_audio_element(&audio_element).unwrap_err();
+
+    let mut mix_presentation = mix_presentation_layouts(&[0x80]);
+    parse_mix_presentation(&mix_presentation).unwrap();
+    mix_presentation.push(0);
+    parse_mix_presentation(&mix_presentation).unwrap_err();
+}
+
+#[test]
+fn truncated_temporal_unit_payloads_error_instead_of_returning_units() {
+    // AudioFrameId(0) declares five payload bytes but supplies two.
+    assert!(matches!(
+        parse_temporal_unit(&[6 << 3, 5, 1, 2]),
+        Err(IamfError::TruncatedObu { .. })
+    ));
+    // A valid frame followed by a truncated frame must not yield a
+    // partial temporal unit.
+    assert!(matches!(
+        parse_temporal_unit(&[6 << 3, 1, 9, 6 << 3, 5, 1]),
+        Err(IamfError::TruncatedObu { .. })
+    ));
+    // A truncated temporal delimiter is malformed, not end-of-stream.
+    assert!(matches!(
+        parse_temporal_unit(&[4 << 3, 1]),
+        Err(IamfError::TruncatedObu { .. })
+    ));
 }
 
 #[test]
@@ -251,6 +301,87 @@ fn parameter_block_recon_gain_without_layout_errors() {
     parse_parameter_block_with_kind(&payload, &kinds, &empty).unwrap_err();
 }
 
+fn codec_config_payload(tag: u32, decoder_config: &[u8]) -> Vec<u8> {
+    let mut payload = vec![0];
+    payload.extend_from_slice(&tag.to_be_bytes());
+    payload.extend(leb(1024));
+    payload.extend_from_slice(&0i16.to_be_bytes());
+    payload.extend_from_slice(decoder_config);
+    payload
+}
+
+fn flac_streaminfo_config() -> Vec<u8> {
+    let mut streaminfo = vec![0u8; 34];
+    streaminfo[0..2].copy_from_slice(&1024u16.to_be_bytes());
+    streaminfo[2..4].copy_from_slice(&1024u16.to_be_bytes());
+    let packed = (48_000u64 << 44) | (1u64 << 41) | (23u64 << 36) | 4096;
+    streaminfo[10..18].copy_from_slice(&packed.to_be_bytes());
+
+    let mut config = vec![0x80, 0, 0, 34];
+    config.extend_from_slice(&streaminfo);
+    config
+}
+
+#[test]
+fn codec_config_uses_values_from_decoder_configs() {
+    // AAC LC, sampling-frequency index 7 (22_050 Hz), two channels.
+    // AAC carries no fixed PCM bit depth, so bit_depth stays unknown (0).
+    let aac = parse_codec_config(&codec_config_payload(0x6d70_3461, &[0x13, 0x90])).unwrap();
+    assert_eq!(aac.sample_rate, 22_050);
+    assert_eq!(aac.bit_depth, 0);
+
+    let flac_config = flac_streaminfo_config();
+    let flac = parse_codec_config(&codec_config_payload(0x664c_6143, &flac_config)).unwrap();
+    assert_eq!(flac.sample_rate, 48_000);
+    assert_eq!(flac.bit_depth, 24);
+    assert_eq!(flac.decoder_config.len(), 34);
+
+    let lpcm = parse_codec_config(&codec_config_payload(
+        0x6970_636d,
+        &[1, 24, 0x00, 0x00, 0xbb, 0x80],
+    ))
+    .unwrap();
+    assert_eq!(lpcm.sample_rate, 48_000);
+    assert_eq!(lpcm.bit_depth, 24);
+    assert_eq!(lpcm.decoder_config, vec![1, 24, 0x00, 0x00, 0xbb, 0x80]);
+}
+
+#[test]
+fn codec_config_rejects_invalid_codec_specific_data() {
+    // AAC at reserved sampling-frequency index 13.
+    parse_codec_config(&codec_config_payload(0x6d70_3461, &[0x16, 0xc0])).unwrap_err();
+    parse_codec_config(&codec_config_payload(0x6d70_3461, &[])).unwrap_err();
+
+    // FLAC config that is not a STREAMINFO metadata block.
+    parse_codec_config(&codec_config_payload(0x664c_6143, &[0x10, 0, 0x22, 0, 0])).unwrap_err();
+    // Garbage after the FLAC metadata blocks.
+    let mut flac_with_trailing = flac_streaminfo_config();
+    flac_with_trailing.push(0);
+    parse_codec_config(&codec_config_payload(0x664c_6143, &flac_with_trailing)).unwrap_err();
+
+    // LPCM sample size and rate outside the IAMF-defined sets.
+    parse_codec_config(&codec_config_payload(
+        0x6970_636d,
+        &[0, 20, 0x00, 0x00, 0xbb, 0x80],
+    ))
+    .unwrap_err();
+    parse_codec_config(&codec_config_payload(
+        0x6970_636d,
+        &[0, 24, 0x00, 0x00, 0x30, 0x39],
+    ))
+    .unwrap_err();
+    parse_codec_config(&codec_config_payload(
+        0x6970_636d,
+        &[2, 24, 0x00, 0x00, 0xbb, 0x80],
+    ))
+    .unwrap_err();
+    parse_codec_config(&codec_config_payload(
+        0x6970_636d,
+        &[0, 24, 0x00, 0x00, 0xbb, 0x80, 0],
+    ))
+    .unwrap_err();
+}
+
 /// `bounded_capacity` must reject leb128 counts greater than the byte
 /// ceiling, the absolute max, or both.
 #[test]
@@ -420,4 +551,79 @@ fn parameter_block_mode_zero_constant_and_variable_subblocks() {
         pb_var.subblocks[1].param_data,
         ParameterData::DemixingInfo { dmixp_mode: 3 }
     ));
+}
+
+fn leb128(mut value: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value > 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            return out;
+        }
+    }
+}
+
+/// A `ReconGain` block whose layers are all absent consumes zero bytes per
+/// subblock, so the remaining-bytes bound cannot stop it. A huge derived
+/// subblock count must be rejected before allocation, not materialized.
+#[test]
+fn parameter_block_recon_gain_all_absent_rejects_huge_subblock_count() {
+    let mut payload = vec![9u8];
+    payload.extend(leb128(2_000_000)); // duration
+    payload.extend(leb128(1)); // constant_subblock_duration -> 2M subblocks
+    let mut kinds = HashMap::new();
+    kinds.insert(9u32, ParameterDataKind::ReconGain);
+    let recon = HashMap::from([(
+        9u32,
+        ReconGainLayout {
+            num_layers: 1,
+            layers_present: vec![false],
+        },
+    )]);
+    // `is_err` (not `unwrap_err`) keeps a regressed run from printing the
+    // whole 2M-entry Ok value into the failure message.
+    assert!(
+        parse_parameter_block_with_kind(&payload, &kinds, &recon).is_err(),
+        "2M zero-byte subblocks must be rejected"
+    );
+
+    // More subblocks than duration ticks is impossible when subblock
+    // durations sum to `duration` (IAMF v1.0 section 3.6.1).
+    let mut payload = vec![9u8];
+    payload.extend(leb128(10)); // duration
+    payload.extend(leb128(0)); // constant_subblock_duration
+    payload.extend(leb128(100)); // num_subblocks > duration
+    parse_parameter_block_with_kind(&payload, &kinds, &recon).unwrap_err();
+}
+
+/// The last subblock's duration is `duration - sum(previous)`; file
+/// controlled durations near `u32::MAX` must saturate, not overflow.
+#[test]
+fn parameter_block_last_subblock_duration_saturates() {
+    let mut payload = vec![3u8];
+    payload.extend(leb128(u32::MAX)); // duration
+    payload.extend(leb128(0)); // constant_subblock_duration
+    payload.extend(leb128(3)); // num_subblocks
+    for _ in 0..2 {
+        payload.extend(leb128(u32::MAX - 1)); // subblock_duration
+        payload.extend([0x00, 0x10, 0x00]); // MixGain Step, +16 dB
+    }
+    payload.extend([0x00, 0x10, 0x00]); // last subblock payload
+    let pb = parse_parameter_block(&payload).expect("saturating sum must not panic");
+    assert_eq!(pb.subblocks.len(), 3);
+    assert_eq!(pb.subblocks[2].subblock_duration, 0);
+}
+
+/// A malformed parameter block inside a temporal unit must surface its
+/// error instead of being silently dropped.
+#[test]
+fn temporal_unit_propagates_parameter_block_errors() {
+    let mut data = vec![3u8 << 3, 1, 0]; // ParameterBlock OBU, truncated payload
+    data.extend([6u8 << 3, 1, 0xAA]); // AudioFrameId(0) OBU, 1-byte payload
+    parse_temporal_unit(&data).unwrap_err();
 }

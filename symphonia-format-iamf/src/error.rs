@@ -51,6 +51,11 @@ pub enum IamfMp4Error {
 }
 
 /// Map a demux error onto the Symphonia error taxonomy.
+///
+/// Symphonia's non-I/O error variants carry only `&'static str`, so this
+/// mapping intentionally uses the static messages already stored in
+/// [`IamfMp4Error`]. It must not format and leak a new string for every
+/// malformed file a caller probes.
 #[must_use]
 pub fn to_symphonia_error(err: IamfMp4Error) -> SymphoniaError {
     match err {
@@ -58,10 +63,47 @@ pub fn to_symphonia_error(err: IamfMp4Error) -> SymphoniaError {
         IamfMp4Error::NotIamf => SymphoniaError::Unsupported("iamf: not an IAMF file"),
         IamfMp4Error::NoAudioTrack => SymphoniaError::Unsupported("iamf: no audio track"),
         IamfMp4Error::Unsupported(what) => SymphoniaError::Unsupported(what),
-        protected @ IamfMp4Error::Protected { .. } => {
-            SymphoniaError::Unsupported(Box::leak(format!("iamf: {protected}").into_boxed_str()))
+        IamfMp4Error::Protected {
+            scheme,
+            version,
+            original,
+        } => {
+            let message = match (scheme.as_str(), version, original.as_str()) {
+                ("cenc", 1, "iamf") => {
+                    Some("iamf: protected IAMF track: scheme cenc v1, original format iamf")
+                }
+                ("cens", 1, "iamf") => {
+                    Some("iamf: protected IAMF track: scheme cens v1, original format iamf")
+                }
+                ("cbc1", 1, "iamf") => {
+                    Some("iamf: protected IAMF track: scheme cbc1 v1, original format iamf")
+                }
+                ("cbcs", 1, "iamf") => {
+                    Some("iamf: protected IAMF track: scheme cbcs v1, original format iamf")
+                }
+                _ => None,
+            };
+            if let Some(message) = message {
+                SymphoniaError::Unsupported(message)
+            } else {
+                // Preserve arbitrary scheme details in the typed source
+                // instead of leaking a formatted string to manufacture a
+                // `&'static str`.
+                SymphoniaError::IoError(std::io::Error::other(IamfMp4Error::Protected {
+                    scheme,
+                    version,
+                    original,
+                }))
+            }
         }
-        other => SymphoniaError::DecodeError(Box::leak(format!("iamf: {other}").into_boxed_str())),
+        IamfMp4Error::MalformedBox(_, message)
+        | IamfMp4Error::MissingBox(message)
+        | IamfMp4Error::BadSampleTable(message) => SymphoniaError::DecodeError(message),
+        IamfMp4Error::NestingTooDeep => SymphoniaError::DecodeError("iamf: box nesting too deep"),
+        IamfMp4Error::BoxTooLarge(_) => SymphoniaError::DecodeError("iamf: box too large"),
+        IamfMp4Error::BadDescriptors(_) => {
+            SymphoniaError::DecodeError("iamf: invalid IAMF descriptors")
+        }
     }
 }
 
@@ -69,4 +111,53 @@ pub fn to_symphonia_error(err: IamfMp4Error) -> SymphoniaError {
 #[must_use]
 pub fn seek_err(kind: SeekErrorKind) -> SymphoniaError {
     SymphoniaError::SeekError(kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IamfMp4Error, to_symphonia_error};
+    use symphonia_core::errors::Error as SymphoniaError;
+
+    #[test]
+    fn symphonia_errors_do_not_require_leaked_formatting() {
+        assert!(matches!(
+            to_symphonia_error(IamfMp4Error::MalformedBox("ftyp", "multiple ftyp boxes")),
+            SymphoniaError::DecodeError("multiple ftyp boxes")
+        ));
+        assert!(matches!(
+            to_symphonia_error(IamfMp4Error::BoxTooLarge(9_000_000)),
+            SymphoniaError::DecodeError("iamf: box too large")
+        ));
+        assert!(matches!(
+            to_symphonia_error(IamfMp4Error::Protected {
+                scheme: "cenc".to_string(),
+                version: 1,
+                original: "iamf".to_string(),
+            }),
+            SymphoniaError::Unsupported(
+                "iamf: protected IAMF track: scheme cenc v1, original format iamf"
+            )
+        ));
+
+        let unknown = to_symphonia_error(IamfMp4Error::Protected {
+            scheme: "zzzz".to_string(),
+            version: 9,
+            original: "iamf".to_string(),
+        });
+        let SymphoniaError::IoError(error) = unknown else {
+            panic!("unknown protected scheme must retain its typed source");
+        };
+        let source = error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<IamfMp4Error>())
+            .expect("typed IAMF error");
+        assert!(matches!(
+            source,
+            IamfMp4Error::Protected {
+                scheme,
+                version: 9,
+                ..
+            } if scheme == "zzzz"
+        ));
+    }
 }

@@ -24,10 +24,10 @@ pub(super) fn shape_corrected_output(
     flags: u32,
     shaping: &mut ShapingInfo,
     channel: usize,
-    _lossy: i32,
+    lossy: i32,
     corrected: i32,
 ) -> i32 {
-    let correction = corrected.wrapping_sub(_lossy);
+    let correction = corrected.wrapping_sub(lossy);
     let shaping_acc = shaping.shaping_acc[channel].wrapping_add(shaping.shaping_delta[channel]);
     shaping.shaping_acc[channel] = shaping_acc;
 

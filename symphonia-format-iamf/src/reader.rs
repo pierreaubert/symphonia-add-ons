@@ -10,8 +10,8 @@ use std::io::{Read, Seek, SeekFrom};
 
 use symphonia_core::codecs::CodecParameters;
 use symphonia_core::codecs::audio::well_known::{
-    CODEC_ID_AAC, CODEC_ID_FLAC, CODEC_ID_OPUS, CODEC_ID_PCM_S16BE, CODEC_ID_PCM_S24BE,
-    CODEC_ID_PCM_S32BE,
+    CODEC_ID_AAC, CODEC_ID_FLAC, CODEC_ID_OPUS, CODEC_ID_PCM_S16BE, CODEC_ID_PCM_S16LE,
+    CODEC_ID_PCM_S24BE, CODEC_ID_PCM_S24LE, CODEC_ID_PCM_S32BE, CODEC_ID_PCM_S32LE,
 };
 use symphonia_core::codecs::audio::{AudioCodecId, AudioCodecParameters};
 use symphonia_core::common::FourCc;
@@ -71,7 +71,48 @@ struct PacketCursor {
     packet_index: u64,
 }
 
+/// Scalar cursor position, copied before a packet read so a failed
+/// seek/read can leave the selected sample unconsumed.
+#[derive(Debug, Clone, Copy)]
+struct PacketCursorState {
+    run_idx: usize,
+    sample_in_run: usize,
+    next_offset: u64,
+    next_media_dts: i64,
+    ordinal: u64,
+    seg_idx: usize,
+    stts_row: usize,
+    stts_left: u32,
+    packet_index: u64,
+}
+
 impl PacketCursor {
+    fn state(&self) -> PacketCursorState {
+        PacketCursorState {
+            run_idx: self.run_idx,
+            sample_in_run: self.sample_in_run,
+            next_offset: self.next_offset,
+            next_media_dts: self.next_media_dts,
+            ordinal: self.ordinal,
+            seg_idx: self.seg_idx,
+            stts_row: self.stts_row,
+            stts_left: self.stts_left,
+            packet_index: self.packet_index,
+        }
+    }
+
+    fn restore(&mut self, state: PacketCursorState) {
+        self.run_idx = state.run_idx;
+        self.sample_in_run = state.sample_in_run;
+        self.next_offset = state.next_offset;
+        self.next_media_dts = state.next_media_dts;
+        self.ordinal = state.ordinal;
+        self.seg_idx = state.seg_idx;
+        self.stts_row = state.stts_row;
+        self.stts_left = state.stts_left;
+        self.packet_index = state.packet_index;
+    }
+
     fn new(symphonia_id: u32, config: IamfTrackConfig) -> Self {
         let next_offset = config.sample_table.runs.first().map_or(0, |r| r.offset);
         // `advance_table` refills and skips exhausted rows, so seeding the
@@ -186,6 +227,41 @@ pub struct IamfFormatReader<'s> {
     metadata: MetadataLog,
 }
 
+/// Validate `ftyp` and locate the single `moov` plus every `moof`.
+fn scan_top_level(
+    reader: &mut MediaSourceStream<'_>,
+    file_len: u64,
+) -> Result<(BoxHeader, Vec<BoxHeader>), IamfMp4Error> {
+    let mut ftyp: Option<Vec<u8>> = None;
+    let mut moov: Option<BoxHeader> = None;
+    let mut moofs: Vec<BoxHeader> = Vec::new();
+
+    walk_children(reader, file_len, 0, |r, child, _| {
+        match &child.typ {
+            b"ftyp" => {
+                if ftyp.is_some() {
+                    return Err(IamfMp4Error::MalformedBox("ftyp", "multiple ftyp boxes"));
+                }
+                ftyp = Some(child.read_payload(r)?);
+            }
+            b"moov" => {
+                if moov.is_some() {
+                    return Err(IamfMp4Error::MalformedBox("moov", "multiple moov boxes"));
+                }
+                moov = Some(*child);
+            }
+            b"moof" => moofs.push(*child),
+            _ => child.skip(r)?,
+        }
+        Ok(true)
+    })?;
+
+    let ftyp = ftyp.ok_or(IamfMp4Error::NotIamf)?;
+    check_ftyp(&ftyp)?;
+    let moov = moov.ok_or(IamfMp4Error::MissingBox("moov"))?;
+    Ok((moov, moofs))
+}
+
 impl<'s> IamfFormatReader<'s> {
     /// Parse all top-level boxes and build per-track demux state.
     ///
@@ -208,26 +284,7 @@ impl<'s> IamfFormatReader<'s> {
             .seek(SeekFrom::Start(0))
             .map_err(SymphoniaError::from)?;
 
-        let mut ftyp: Option<Vec<u8>> = None;
-        let mut moov: Option<BoxHeader> = None;
-        let mut moofs: Vec<BoxHeader> = Vec::new();
-
-        walk_children(&mut reader, file_len, 0, |r, child, _| {
-            match &child.typ {
-                b"ftyp" => {
-                    ftyp = Some(child.read_payload(r)?);
-                }
-                b"moov" => moov = Some(*child),
-                b"moof" => moofs.push(*child),
-                _ => child.skip(r)?,
-            }
-            Ok(true)
-        })
-        .map_err(to_symphonia_error)?;
-
-        let ftyp = ftyp.ok_or_else(|| to_symphonia_error(IamfMp4Error::NotIamf))?;
-        check_ftyp(&ftyp).map_err(to_symphonia_error)?;
-        let moov = moov.ok_or_else(|| to_symphonia_error(IamfMp4Error::MissingBox("moov")))?;
+        let (moov, moofs) = scan_top_level(&mut reader, file_len).map_err(to_symphonia_error)?;
 
         // Walk moov for the movie timescale, tracks, and fragment
         // defaults.
@@ -242,6 +299,9 @@ impl<'s> IamfFormatReader<'s> {
         walk_children(&mut reader, moov_end, 1, |r, child, _| {
             match &child.typ {
                 b"mvhd" => {
+                    if movie_timescale.is_some() {
+                        return Err(IamfMp4Error::MalformedBox("moov", "multiple mvhd boxes"));
+                    }
                     movie_timescale = Some(parse_mvhd_timescale(&child.read_payload(r)?)?);
                 }
                 b"trak" => {
@@ -320,11 +380,15 @@ impl<'s> IamfFormatReader<'s> {
     }
 }
 
-/// Reject sample tables that point outside the file.
+/// Reject sample tables that point outside the file or contain a
+/// sample too large to buffer as one packet.
 fn validate_sample_bounds(config: &IamfTrackConfig, file_len: u64) -> Result<(), IamfMp4Error> {
     for run in &config.sample_table.runs {
         let mut end = run.offset;
         for &size in &run.sizes {
+            if u64::from(size) > MAX_SAMPLE_BYTES {
+                return Err(IamfMp4Error::BoxTooLarge(u64::from(size)));
+            }
             end = end
                 .checked_add(u64::from(size))
                 .ok_or(IamfMp4Error::BadSampleTable("sample offset overflow"))?;
@@ -367,7 +431,9 @@ fn build_track(config: &IamfTrackConfig, sym_id: u32, is_default: bool) -> Symph
         .with_time_base(time_base)
         .with_duration(Duration::new(config.edit_plan.presentation_duration))
         .with_num_frames(num_frames)
-        .with_start_ts(Timestamp::new(config.edit_plan.first_pts()));
+        .with_start_ts(Timestamp::new(
+            config.edit_plan.first_pts(&config.sample_table),
+        ));
     if is_default {
         track.with_flags(TrackFlags::DEFAULT);
     }
@@ -380,30 +446,61 @@ fn symphonia_codec(codec: &CodecConfig) -> SymphoniaResult<AudioCodecId> {
         CodecId::Opus => Ok(CODEC_ID_OPUS),
         CodecId::AacLc => Ok(CODEC_ID_AAC),
         CodecId::Flac => Ok(CODEC_ID_FLAC),
-        CodecId::Lpcm => match codec.bit_depth {
-            16 => Ok(CODEC_ID_PCM_S16BE),
-            24 => Ok(CODEC_ID_PCM_S24BE),
-            32 => Ok(CODEC_ID_PCM_S32BE),
-            other => Err(SymphoniaError::Unsupported(Box::leak(
-                format!("iamf: lpcm bit depth {other}").into_boxed_str(),
-            ))),
-        },
+        CodecId::Lpcm => {
+            // The retained LPCM configuration starts with the IAMF
+            // byte-order flag: 0 = big-endian, 1 = little-endian.
+            let little_endian = match codec.decoder_config.first() {
+                Some(0) => false,
+                Some(1) => true,
+                Some(_) => {
+                    return Err(SymphoniaError::Unsupported(
+                        "iamf: invalid lpcm format flags",
+                    ));
+                }
+                None => {
+                    return Err(SymphoniaError::Unsupported(
+                        "iamf: missing lpcm format flags",
+                    ));
+                }
+            };
+            match (codec.bit_depth, little_endian) {
+                (16, false) => Ok(CODEC_ID_PCM_S16BE),
+                (16, true) => Ok(CODEC_ID_PCM_S16LE),
+                (24, false) => Ok(CODEC_ID_PCM_S24BE),
+                (24, true) => Ok(CODEC_ID_PCM_S24LE),
+                (32, false) => Ok(CODEC_ID_PCM_S32BE),
+                (32, true) => Ok(CODEC_ID_PCM_S32LE),
+                _ => Err(SymphoniaError::Unsupported(
+                    "iamf: unsupported lpcm bit depth",
+                )),
+            }
+        }
     }
 }
 
 impl Scoreable for IamfFormatReader<'_> {
     fn score(mut src: ScopedStream<&mut MediaSourceStream<'_>>) -> SymphoniaResult<Score> {
         // Positioned at the `ftyp` marker: major(4) + minor(4), then the
-        // compatible-brand list. Scan the first brands for `iamf`.
-        let mut buf = [0u8; 40];
+        // compatible-brand list. The box size precedes the marker and is
+        // outside the scoped stream, so scan aligned FourCC brands until
+        // the scoped bytes end or a word cannot be a brand. That covers
+        // long compatible-brand lists without buffering the whole box;
+        // `try_new` still validates the actual `ftyp` bounds.
         let mut claimed = false;
-        if src.read_buf_exact(&mut buf).is_ok() {
-            for brand in buf.as_chunks::<4>().0 {
-                if brand == b"iamf" {
-                    claimed = true;
-                    break;
-                }
+        let mut word_index = 0usize;
+        while let Ok(word) = src.read_quad_bytes() {
+            if &word == b"iamf" {
+                claimed = true;
+                break;
             }
+            if word_index >= 3
+                && !word
+                    .iter()
+                    .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+            {
+                break;
+            }
+            word_index = word_index.saturating_add(1);
         }
         Ok(if claimed {
             Score::Supported(100)
@@ -464,9 +561,10 @@ impl FormatReader for IamfFormatReader<'_> {
                 (track_id, ts)
             }
         };
-        if !self.tracks.iter().any(|t| t.id == track_id) {
+        let Some(track) = self.tracks.iter().find(|t| t.id == track_id) else {
             return Err(seek_err(SeekErrorKind::InvalidTrack));
-        }
+        };
+        let actual_ts = track.start_ts;
         self.cursor_index = 0;
         for cursor in &mut self.cursors {
             cursor.rewind();
@@ -474,7 +572,7 @@ impl FormatReader for IamfFormatReader<'_> {
         Ok(SeekedTo {
             track_id,
             required_ts,
-            actual_ts: Timestamp::ZERO,
+            actual_ts,
         })
     }
 
@@ -487,25 +585,32 @@ impl FormatReader for IamfFormatReader<'_> {
             let Some(cursor) = self.cursors.get_mut(self.cursor_index) else {
                 return Ok(None);
             };
+            let state = cursor.state();
             let Some((offset, size, ts, dur)) = cursor.take_sample() else {
                 self.cursor_index += 1;
                 continue;
             };
             if u64::from(size) > MAX_SAMPLE_BYTES {
+                cursor.restore(state);
                 return Err(to_symphonia_error(IamfMp4Error::BoxTooLarge(u64::from(
                     size,
                 ))));
             }
-            self.reader
-                .seek(SeekFrom::Start(offset))
-                .map_err(SymphoniaError::from)?;
-            let len = usize::try_from(size)
-                .ok()
-                .ok_or_else(|| to_symphonia_error(IamfMp4Error::BoxTooLarge(u64::from(size))))?;
+            if let Err(error) = self.reader.seek(SeekFrom::Start(offset)) {
+                cursor.restore(state);
+                return Err(SymphoniaError::from(error));
+            }
+            let Ok(len) = usize::try_from(size) else {
+                cursor.restore(state);
+                return Err(to_symphonia_error(IamfMp4Error::BoxTooLarge(u64::from(
+                    size,
+                ))));
+            };
             let mut data = vec![0u8; len];
-            self.reader
-                .read_exact(&mut data)
-                .map_err(SymphoniaError::from)?;
+            if let Err(error) = self.reader.read_exact(&mut data) {
+                cursor.restore(state);
+                return Err(SymphoniaError::from(error));
+            }
             return Ok(Some(Packet::new(
                 cursor.symphonia_id,
                 Timestamp::new(ts),

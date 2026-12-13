@@ -51,6 +51,7 @@ pub(super) struct DecodeBlock<'a> {
     pub(super) decorr_passes: [DecorrPass; MAX_NTERMS],
     pub(super) decorr_pass_count: usize,
     pub(super) entropy: Option<EntropyVars>,
+    pub(super) decorr_weights: Option<&'a [u8]>,
     pub(super) decorr_samples: Option<&'a [u8]>,
     pub(super) hybrid_profile: Option<HybridProfile>,
     pub(super) shaping_info: Option<ShapingInfo>,
@@ -76,6 +77,7 @@ impl<'a> DecodeBlock<'a> {
             decorr_passes: [DecorrPass::default(); MAX_NTERMS],
             decorr_pass_count: 0,
             entropy: None,
+            decorr_weights: None,
             decorr_samples: None,
             hybrid_profile: None,
             shaping_info: None,
@@ -101,13 +103,9 @@ impl<'a> DecodeBlock<'a> {
                         &mut parsed.decorr_passes,
                     )?;
                 }
-                ID_DECORR_WEIGHTS => {
-                    parse_decorr_weights(
-                        metadata.data,
-                        parsed.header.flags,
-                        parsed.decorr_passes_mut(),
-                    )?;
-                }
+                // Deferred like samples: weights may precede the terms
+                // sub-block, and applying them needs the parsed passes.
+                ID_DECORR_WEIGHTS => parsed.decorr_weights = Some(metadata.data),
                 ID_DECORR_SAMPLES => parsed.decorr_samples = Some(metadata.data),
                 ID_ENTROPY_VARS => {
                     parsed.entropy = Some(parse_entropy_vars(metadata.data, parsed.header.flags)?);
@@ -126,10 +124,16 @@ impl<'a> DecodeBlock<'a> {
                 ID_WV_BITSTREAM => parsed.wv_bitstream = Some(metadata.data),
                 ID_WVC_BITSTREAM => parsed.wvc_bitstream = Some(metadata.data),
                 ID_WVX_BITSTREAM => {
+                    if parsed.wvx_bitstream.is_some() {
+                        return decode_error("wavpack: duplicate wvx bitstream");
+                    }
                     parsed.wvx_bitstream = Some(metadata.data);
                     parsed.wvx_new_bitstream = false;
                 }
                 ID_WVX_NEW_BITSTREAM => {
+                    if parsed.wvx_bitstream.is_some() {
+                        return decode_error("wavpack: duplicate wvx bitstream");
+                    }
                     parsed.wvx_bitstream = Some(metadata.data);
                     parsed.wvx_new_bitstream = true;
                 }
@@ -142,10 +146,18 @@ impl<'a> DecodeBlock<'a> {
             return decode_error("wavpack: missing audio bitstream");
         }
 
+        if let Some(decorr_weights) = parsed.decorr_weights {
+            parse_decorr_weights(
+                decorr_weights,
+                parsed.header.flags,
+                parsed.decorr_passes_mut(),
+            )?;
+        }
+
         if let Some(decorr_samples) = parsed.decorr_samples {
             parse_decorr_samples(
                 decorr_samples,
-                parsed.header._version,
+                parsed.header.version,
                 parsed.header.flags,
                 parsed.decorr_passes_mut(),
             )?;
@@ -196,7 +208,7 @@ impl<'a> DecodeBlock<'a> {
                 dsd_scratch,
             )?;
             let crc = dsd_crc(samples);
-            if crc != self.header._crc {
+            if crc != self.header.crc {
                 return decode_error("wavpack: dsd crc mismatch");
             }
             expand_false_stereo(samples, self.header.flags);

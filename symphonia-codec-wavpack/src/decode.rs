@@ -25,25 +25,39 @@ pub(super) fn decode_dsd_into(
     scratch: &mut DsdScratch,
 ) -> Result<()> {
     let channels = if flags & MONO_FLAG != 0 { 1 } else { 2 };
-    let total = block_samples.saturating_mul(channels);
+    let Some(total) = block_samples.checked_mul(channels) else {
+        return decode_error("wavpack: dsd sample count overflow");
+    };
     samples.clear();
-    samples.reserve(total);
 
     match dsd.mode {
         0 => {
+            // Validate before reserving: `total` is header-controlled
+            // until the payload length confirms it.
             if dsd.payload.len() < total {
                 return decode_error("wavpack: truncated dsd payload");
             }
+            samples.reserve(total);
             samples.extend(dsd.payload[..total].iter().copied().map(i32::from));
         }
-        1 => decode_dsd_mode_fast_into(samples, dsd.payload, total, channels, scratch)?,
-        3 => decode_dsd_mode_high_into(samples, dsd.payload, total, channels, scratch)?,
+        1 => {
+            samples.reserve(total.min(1 << 20));
+            decode_dsd_mode_fast_into(samples, dsd.payload, total, channels, scratch)?;
+        }
+        3 => {
+            samples.reserve(total.min(1 << 20));
+            decode_dsd_mode_high_into(samples, dsd.payload, total, channels, scratch)?;
+        }
         _ => return unsupported_error("wavpack: unknown compressed dsd mode"),
     }
 
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "the DSD range decoder is one linear state machine mirroring bitstream order"
+)]
 pub(super) fn decode_dsd_mode_fast_into(
     output: &mut Vec<i32>,
     payload: &[u8],
@@ -56,12 +70,12 @@ pub(super) fn decode_dsd_mode_fast_into(
     }
 
     let mut cursor = 0usize;
-    let history_bits = payload[cursor];
+    let history_bit_count = payload[cursor];
     cursor += 1;
-    if history_bits > MAX_HISTORY_BITS {
+    if history_bit_count > MAX_HISTORY_BITS {
         return decode_error("wavpack: invalid dsd history bits");
     }
-    let history_bins = 1usize << history_bits;
+    let history_bins = 1usize << history_bit_count;
 
     let max_probability = payload[cursor];
     cursor += 1;
@@ -276,7 +290,7 @@ pub(super) fn decode_dsd_mode_high_into(
                 let pp = &mut ptable[pidx];
                 let split = low
                     .wrapping_add(((high.wrapping_sub(low)) >> 8).wrapping_mul((*pp >> 16) as u32));
-                let filter0 = if value <= split {
+                let decoded_bit = if value <= split {
                     high = split;
                     *pp += (UP - *pp) >> DECAY;
                     -1
@@ -297,11 +311,11 @@ pub(super) fn decode_dsd_mode_high_into(
                 }
 
                 state.value += state.filter6 * 8;
-                state.byte = (state.byte << 1) | ((filter0 & 1) as u8);
-                state.factor += (((state.value ^ filter0) >> 31) | 1)
+                state.byte = (state.byte << 1) | ((decoded_bit & 1) as u8);
+                state.factor += (((state.value ^ decoded_bit) >> 31) | 1)
                     & ((state.value ^ (state.value - (state.filter6 * 16))) >> 31);
-                state.filter1 += ((filter0 & VALUE_ONE) - state.filter1) >> 6;
-                state.filter2 += ((filter0 & VALUE_ONE) - state.filter2) >> 4;
+                state.filter1 += ((decoded_bit & VALUE_ONE) - state.filter1) >> 6;
+                state.filter2 += ((decoded_bit & VALUE_ONE) - state.filter2) >> 4;
                 state.filter3 += (state.filter2 - state.filter3) >> 4;
                 state.filter4 += (state.filter3 - state.filter4) >> 4;
                 state.value = (state.filter4 - state.filter5) >> 4;

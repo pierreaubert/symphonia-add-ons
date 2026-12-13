@@ -9,7 +9,7 @@ use std::io::Cursor;
 
 use symphonia_core::codecs::CodecParameters;
 use symphonia_core::codecs::audio::well_known::{
-    CODEC_ID_AAC, CODEC_ID_FLAC, CODEC_ID_OPUS, CODEC_ID_PCM_S16BE,
+    CODEC_ID_AAC, CODEC_ID_FLAC, CODEC_ID_OPUS, CODEC_ID_PCM_S16BE, CODEC_ID_PCM_S24LE,
 };
 use symphonia_core::errors::{Error as SymphoniaError, SeekErrorKind};
 use symphonia_core::formats::probe::{Hint, Probe};
@@ -210,6 +210,9 @@ struct FileOpts {
     /// `ctts` box version (0 unsigned, 1 signed).
     ctts_version: u8,
     iacb_version: u8,
+    /// Per-section `iacb` versions (index-aligned); sections past the
+    /// end fall back to `iacb_version`.
+    iacb_versions: Vec<u8>,
     /// Future-field bytes appended after the OBU section inside `iacb`.
     iacb_trailing: Vec<u8>,
     /// Sample-entry index per chunk segment; frames split evenly across
@@ -250,6 +253,7 @@ impl Default for FileOpts {
             ctts: None,
             ctts_version: 0,
             iacb_version: 1,
+            iacb_versions: Vec::new(),
             iacb_trailing: Vec::new(),
             segments: Vec::new(),
             with_roll: Some(0),
@@ -344,14 +348,14 @@ fn build_file(frames: &[Vec<u8>], sections: &[Vec<u8>], opts: &FileOpts) -> Vec<
 
 /// One `iamf` sample entry: `AudioSampleEntry` fields plus the `iacb`
 /// child box (version byte, leb128 OBU size, OBUs, future bytes).
-fn iamf_entry(obu_section: &[u8], opts: &FileOpts) -> Vec<u8> {
+fn iamf_entry(obu_section: &[u8], iacb_version: u8, opts: &FileOpts) -> Vec<u8> {
     let mut fields = vec![0u8; 6]; // reserved
     fields.extend(1u16.to_be_bytes()); // data_reference_index
     fields.extend([0u8; 8]); // reserved
     fields.extend(0u16.to_be_bytes()); // channelcount (SHALL be 0)
     fields.extend(0u16.to_be_bytes()); // samplesize
     fields.extend(0u32.to_be_bytes()); // samplerate (SHALL be 0)
-    let mut iacb_payload = vec![opts.iacb_version];
+    let mut iacb_payload = vec![iacb_version];
     iacb_payload.extend(leb(
         u32::try_from(obu_section.len()).expect("fixture fits in u32")
     ));
@@ -483,8 +487,13 @@ fn stbl_box(deltas: &[u32], frames: &[Vec<u8>], sections: &[Vec<u8>], opts: &Fil
         .expect("fixture fits in u32")
         .to_be_bytes()
         .to_vec();
-    for section in sections {
-        desc_entries.extend(iamf_entry(section, opts));
+    for (index, section) in sections.iter().enumerate() {
+        let version = opts
+            .iacb_versions
+            .get(index)
+            .copied()
+            .unwrap_or(opts.iacb_version);
+        desc_entries.extend(iamf_entry(section, version, opts));
     }
     for spec in &opts.enca_entries {
         desc_entries.extend(enca_entry(spec));
@@ -762,6 +771,21 @@ fn probe_registers_and_scores() {
 }
 
 #[test]
+fn probe_finds_late_iamf_compatible_brand() {
+    let frames = opus_frames();
+    let mut brands = vec![*b"zzzz"; 9];
+    brands.push(*b"iamf");
+    let opts = FileOpts {
+        ftyp_brands: brands,
+        ..FileOpts::default()
+    };
+    let file = build_file(&frames, &[opus_obu_section(0)], &opts);
+    let mut reader = probe_file(file);
+    let packet = reader.next_packet().unwrap().unwrap();
+    assert_eq!(packet.data.as_ref(), frames[0].as_slice());
+}
+
+#[test]
 fn seek_rewinds_to_start() {
     let frames = opus_frames();
     let file = build_file(&frames, &[opus_obu_section(0)], &FileOpts::default());
@@ -903,6 +927,20 @@ fn elst_leading_empty_edit_delays_start() {
     assert_eq!(track.start_ts, Timestamp::new(1000));
     assert_eq!(track.duration, Some(Duration::new(3880)));
     assert_eq!(track.num_frames, Some(2880));
+    let seeked = reader
+        .seek(
+            SeekMode::Accurate,
+            SeekTo::Timestamp {
+                ts: Timestamp::ZERO,
+                track_id: 1,
+            },
+        )
+        .expect("rewind");
+    assert_eq!(seeked.actual_ts, Timestamp::new(1000));
+    assert_eq!(
+        reader.next_packet().unwrap().unwrap().pts,
+        Timestamp::new(1000)
+    );
 }
 
 #[test]
@@ -1279,11 +1317,17 @@ fn codec_ids_map_to_well_known() {
             false,
         ),
         (*b"mp4a", vec![0x12, 0x10], CODEC_ID_AAC, true),
-        (*b"fLaC", vec![0x10, 0, 0x22, 0, 0], CODEC_ID_FLAC, true),
+        (*b"fLaC", flac_decoder_config(), CODEC_ID_FLAC, true),
         (
             *b"ipcm",
             vec![0, 16, 0, 0, 0xBB, 0x80],
             CODEC_ID_PCM_S16BE,
+            false,
+        ),
+        (
+            *b"ipcm",
+            vec![1, 24, 0, 0, 0xBB, 0x80],
+            CODEC_ID_PCM_S24LE,
             false,
         ),
     ];
@@ -1309,6 +1353,20 @@ fn codec_ids_map_to_well_known() {
             other => panic!("expected audio params, got {other:?}"),
         }
     }
+}
+
+/// One-block FLAC decoder configuration containing 48 kHz / 24-bit
+/// STREAMINFO.
+fn flac_decoder_config() -> Vec<u8> {
+    let mut streaminfo = vec![0u8; 34];
+    streaminfo[0..2].copy_from_slice(&1024u16.to_be_bytes());
+    streaminfo[2..4].copy_from_slice(&1024u16.to_be_bytes());
+    let packed = (48_000u64 << 44) | (1u64 << 41) | (23u64 << 36) | 4096;
+    streaminfo[10..18].copy_from_slice(&packed.to_be_bytes());
+
+    let mut config = vec![0x80, 0, 0, 34];
+    config.extend_from_slice(&streaminfo);
+    config
 }
 
 /// Descriptor section with a custom codec-config body (AAC/FLAC/LPCM shapes).
@@ -1452,6 +1510,48 @@ fn rejects_sample_past_eof() {
 }
 
 #[test]
+fn rejects_duplicate_ftyp_and_moov() {
+    let base = build_file(&opus_frames(), &[opus_obu_section(0)], &FileOpts::default());
+    let ftyp_len = u32::from_be_bytes(base[0..4].try_into().expect("ftyp size")) as usize;
+
+    let mut duplicate_ftyp = base.clone();
+    duplicate_ftyp.extend_from_slice(&base[..ftyp_len]);
+    let error = open_expect_error(duplicate_ftyp);
+    assert!(
+        matches!(error, SymphoniaError::DecodeError(msg) if msg.contains("multiple ftyp boxes")),
+        "unexpected error: {error:?}"
+    );
+
+    let moov_len =
+        u32::from_be_bytes(base[ftyp_len..ftyp_len + 4].try_into().expect("moov size")) as usize;
+    let mut duplicate_moov = base.clone();
+    duplicate_moov.extend_from_slice(&base[ftyp_len..ftyp_len + moov_len]);
+    let error = open_expect_error(duplicate_moov);
+    assert!(
+        matches!(error, SymphoniaError::DecodeError(msg) if msg.contains("multiple moov boxes")),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[test]
+fn rejects_oversize_sample_at_open() {
+    // The oversize sample is fully inside the file, so EOF validation
+    // alone cannot catch it. It must be rejected before any packet is
+    // consumed rather than dropped by a failing `next_packet` call.
+    let frames = vec![
+        vec![0x11; 64],
+        vec![0x22; 8 * 1024 * 1024 + 1],
+        vec![0x33; 64],
+    ];
+    let file = build_file(&frames, &[opus_obu_section(0)], &FileOpts::default());
+    let error = open_expect_error(file);
+    assert!(
+        matches!(error, SymphoniaError::DecodeError(msg) if msg.contains("box too large")),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[test]
 fn roll_groups_absent_rejected_for_opus() {
     // Opus samples SHALL carry `roll` groups.
     let opts = FileOpts {
@@ -1482,7 +1582,7 @@ fn roll_groups_mismatch_rejected() {
 #[test]
 fn roll_groups_absent_allowed_for_flac() {
     // Non-Opus/AAC codecs tolerate missing roll groups.
-    let section = custom_cc_section(*b"fLaC", &[0x10, 0, 0x22, 0, 0], 0);
+    let section = custom_cc_section(*b"fLaC", &flac_decoder_config(), 0);
     let opts = FileOpts {
         with_roll: None,
         ..FileOpts::default()
@@ -1576,6 +1676,39 @@ fn two_entries_switch_mid_track() {
     let rebuilt = reassemble_ia_sequence(std::slice::from_ref(config)).expect("reassemble");
     let (desc, _) = parse_descriptors(&rebuilt).expect("rebuilt parses");
     assert_eq!(desc.codec_configs.len(), 2);
+}
+
+/// Entry 1 carries an unknown `iacb` version (ignored per spec), entry 2
+/// is usable. `stsc` description indices are positional in the original
+/// `stsd`, so referencing entry 2 must select it (not be renumbered by
+/// filtering), and referencing the ignored entry 1 must be rejected
+/// instead of silently binding entry 2.
+#[test]
+fn mixed_iacb_versions_keep_stsd_positions() {
+    let frames = opus_frames();
+    let sections = [opus_obu_section(0), custom_opus_section(7)];
+    let opts = FileOpts {
+        iacb_versions: vec![2, 1],
+        segments: vec![2],
+        ..FileOpts::default()
+    };
+    let file = build_file(&frames, &sections, &opts);
+    let mut reader = open_reader(file);
+    let config = reader.track_config(1).expect("config");
+    assert_eq!(config.entries.len(), 1);
+    assert_eq!(config.entries[0].codec_config.codec_config_id, 7);
+    assert_eq!(config.sample_table.runs[0].entry_idx, 0);
+    assert_eq!(drain_packets(&mut reader).len(), 3);
+
+    let opts = FileOpts {
+        segments: vec![1],
+        ..opts
+    };
+    let file = build_file(&frames, &sections, &opts);
+    assert!(matches!(
+        open_expect_error(file),
+        SymphoniaError::DecodeError(_)
+    ));
 }
 
 #[test]
@@ -1911,8 +2044,13 @@ fn stbl_empty(sections: &[Vec<u8>], opts: &FileOpts) -> Vec<u8> {
         .expect("fixture fits in u32")
         .to_be_bytes()
         .to_vec();
-    for section in sections {
-        desc_entries.extend(iamf_entry(section, opts));
+    for (index, section) in sections.iter().enumerate() {
+        let version = opts
+            .iacb_versions
+            .get(index)
+            .copied()
+            .unwrap_or(opts.iacb_version);
+        desc_entries.extend(iamf_entry(section, version, opts));
     }
     let entry_table = full(*b"stsd", 0, 0, &desc_entries);
     let timing_table = full(*b"stts", 0, 0, &0u32.to_be_bytes());
@@ -2098,7 +2236,7 @@ fn drain_packets(reader: &mut IamfFormatReader<'_>) -> Vec<symphonia_core::packe
 }
 
 fn flac_section() -> Vec<u8> {
-    custom_cc_section(*b"fLaC", &[0x10, 0, 0x22, 0, 0], 0)
+    custom_cc_section(*b"fLaC", &flac_decoder_config(), 0)
 }
 
 #[test]
@@ -2848,6 +2986,7 @@ fn ctts_v0_shifts_pts() {
             Timestamp::new(480 + i64::try_from(i).expect("small index") * 960)
         );
     }
+    assert_eq!(reader.tracks()[0].start_ts, Timestamp::new(480));
     let config = reader.track_config(1).expect("config");
     assert_eq!(config.sample_table.sample_ctts, vec![480, 480, 480]);
 }
@@ -2874,6 +3013,21 @@ fn ctts_v1_signed_offsets() {
 fn rejects_ctts_count_mismatch() {
     let opts = FileOpts {
         ctts: Some(vec![(2, 0)]),
+        ..FileOpts::default()
+    };
+    let file = build_file(&opus_frames(), &[opus_obu_section(0)], &opts);
+    assert!(matches!(
+        open_expect_error(file),
+        SymphoniaError::DecodeError(_)
+    ));
+}
+
+/// One `ctts` row claiming 10M samples in a 3-sample track must be
+/// rejected on its running total, not expanded into a huge vec first.
+#[test]
+fn rejects_ctts_huge_row_count() {
+    let opts = FileOpts {
+        ctts: Some(vec![(10_000_000, 7)]),
         ..FileOpts::default()
     };
     let file = build_file(&opus_frames(), &[opus_obu_section(0)], &opts);
@@ -3070,6 +3224,56 @@ fn traf_roll_groups_validated() {
     );
     let mut reader = open_reader(file);
     assert_eq!(drain_packets(&mut reader).len(), 4);
+}
+
+/// Fragments-only Opus whose `traf` carries valid `roll` groups must
+/// open: the validated distances are recorded into the merged table, so
+/// the post-merge roll check does not reject the track as group-less.
+#[test]
+fn fragments_only_opus_traf_roll_groups_open() {
+    let frag = [vec![0x33; 96], vec![0x44; 48]];
+    let spec = FragSpec {
+        track_id: 1,
+        desc: Some(1),
+        default_duration: Some(960),
+        default_size: None,
+        base: FragBase::Patched,
+        tfdt: None,
+        empty: false,
+        traf_sdtp: false,
+        traf_sbgp: Some((*b"roll", vec![(2, 1)])),
+        traf_sgpd_roll: Some(vec![0]),
+        traf_sgpd_raw: None,
+        traf_saiz: false,
+        truns: vec![FragTrun {
+            data_offset: FragOffset::Explicit(0),
+            version: 0,
+            first_sample_flags: false,
+            cts: Vec::new(),
+            samples: frag
+                .iter()
+                .map(|data| FragSample {
+                    data: data.clone(),
+                    duration: None,
+                    size: Some(u32::try_from(data.len()).expect("fixture fits in u32")),
+                })
+                .collect(),
+        }],
+    };
+    let file = build_fragmented_file(
+        &[],
+        &[opus_obu_section(0)],
+        &FileOpts::default(),
+        Some(&trex_960()),
+        &[spec],
+    );
+    let mut reader = open_reader(file);
+    let packets = drain_packets(&mut reader);
+    assert_eq!(packets.len(), 2);
+    assert_eq!(packets[0].data.as_ref(), frag[0].as_slice());
+    assert_eq!(packets[1].data.as_ref(), frag[1].as_slice());
+    let config = reader.track_config(1).expect("config");
+    assert_eq!(config.sample_table.sample_roll, vec![0, 0]);
 }
 
 #[test]
@@ -3412,9 +3616,8 @@ fn codecs_string_per_codec() {
         ),
         (*b"mp4a", vec![0x12, 0x10], "iamf.000.000.mp4a.40.2"),
         (*b"mp4a", vec![0x2A, 0x10], "iamf.000.000.mp4a.40.5"),
-        (*b"mp4a", vec![0xF8, 0x00], "iamf.000.000.mp4a.40.32"),
-        (*b"mp4a", Vec::new(), "iamf.000.000.mp4a.40.2"),
-        (*b"fLaC", vec![0x10, 0, 0x22, 0, 0], "iamf.000.000.fLaC"),
+        (*b"mp4a", vec![0xF8, 0x00, 0x00], "iamf.000.000.mp4a.40.32"),
+        (*b"fLaC", flac_decoder_config(), "iamf.000.000.fLaC"),
         (*b"ipcm", vec![0, 16, 0, 0, 0xBB, 0x80], "iamf.000.000.ipcm"),
     ];
     for (tag, decoder_config, expected) in cases {
